@@ -60,6 +60,8 @@ struct llama_context {
 
     void synchronize();
 
+    bool share_compute_buffers(llama_context & other);
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
@@ -407,6 +409,8 @@ private:
     };
 
     std::vector<swap_info> output_swaps;
+
+    llama_context * compute_peer = nullptr;
 
     ggml_backend_sched_ptr sched;
 

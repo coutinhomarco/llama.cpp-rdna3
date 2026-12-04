@@ -621,6 +621,11 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (compute_peer) {
+        compute_peer->compute_peer = nullptr;
+        compute_peer = nullptr;
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -931,6 +936,10 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    if (compute_peer && sched && compute_peer->sched) {
+        ggml_backend_sched_share_buffers(sched.get(), compute_peer->sched.get());
+    }
 }
 
 void llama_context::synchronize() {
@@ -4713,6 +4722,25 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+bool llama_context::share_compute_buffers(llama_context & other) {
+    if (!sched || !other.sched) {
+        return false;
+    }
+    if (ggml_backend_sched_share_buffers(sched.get(), other.sched.get())) {
+        compute_peer = &other;
+        other.compute_peer = this;
+        return true;
+    }
+    return false;
+}
+
+bool llama_share_compute_buffers(llama_context * ctx_a, llama_context * ctx_b) {
+    if (!ctx_a || !ctx_b) {
+        return false;
+    }
+    return ctx_a->share_compute_buffers(*ctx_b);
 }
 
 float * llama_get_logits(llama_context * ctx) {

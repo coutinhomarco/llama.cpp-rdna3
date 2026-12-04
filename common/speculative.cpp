@@ -3275,6 +3275,13 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+
+        const char * share_env = std::getenv("LLAMA_SHARE_DRAFT_SCRATCH");
+        if (!share_env || std::string(share_env) != "0") {
+            if (llama_share_compute_buffers(ctx_tgt, ctx_dft)) {
+                LOG_INF("%s: shared non-host compute scratch buffer between target and draft\n", __func__);
+            }
+        }
     } else if (spec_mtp) {
         model_path = params.model.path;
 
@@ -3287,6 +3294,13 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+
+        const char * share_env = std::getenv("LLAMA_SHARE_DRAFT_SCRATCH");
+        if (!share_env || std::string(share_env) != "0") {
+            if (llama_share_compute_buffers(ctx_tgt, ctx_dft)) {
+                LOG_INF("%s: shared non-host compute scratch buffer between target and MTP\n", __func__);
+            }
+        }
     }
 }
 

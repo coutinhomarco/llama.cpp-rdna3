@@ -2634,6 +2634,13 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
 }
 
+bool ggml_backend_sched_share_buffers(ggml_backend_sched_t a, ggml_backend_sched_t b) {
+    if (!a || !b) {
+        return false;
+    }
+    return ggml_gallocr_share_buffers(a->galloc, b->galloc);
+}
+
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);

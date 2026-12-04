@@ -73,6 +73,9 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// Share non-host compute buffers of matching buffer types between two gallocr instances (keeps larger buffer)
+GGML_API bool ggml_gallocr_share_buffers(ggml_gallocr_t a, ggml_gallocr_t b);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

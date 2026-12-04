@@ -395,10 +395,14 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
 
 struct vbuffer {
     ggml_backend_buffer_t chunks[GGML_VBUFFER_MAX_CHUNKS];
+    int ref_count;
 };
 
 static void ggml_vbuffer_free(struct vbuffer * buf) {
     if (buf == NULL) {
+        return;
+    }
+    if (--buf->ref_count > 0) {
         return;
     }
     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
@@ -424,6 +428,7 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     if (buf == NULL) {
         return NULL;
     }
+    buf->ref_count = 1;
 
     for (int n = 0; n < talloc->n_chunks; n++) {
         size_t chunk_size = talloc->chunks[n]->max_size;
@@ -1111,6 +1116,59 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+bool ggml_gallocr_share_buffers(ggml_gallocr_t a, ggml_gallocr_t b) {
+    if (!a || !b) {
+        return false;
+    }
+    bool shared = false;
+    for (int i = 0; i < a->n_buffers; i++) {
+        if (!a->buffers[i] || ggml_backend_buft_is_host(a->bufts[i])) {
+            continue;
+        }
+        if (a->buffers[i]->chunks[0] == NULL || (GGML_VBUFFER_MAX_CHUNKS > 1 && a->buffers[i]->chunks[1] != NULL)) {
+            continue;
+        }
+        for (int j = 0; j < b->n_buffers; j++) {
+            if (a->bufts[i] != b->bufts[j] || !b->buffers[j]) {
+                continue;
+            }
+            if (a->buffers[i] == b->buffers[j]) {
+                shared = true;
+                continue;
+            }
+            if (b->buffers[j]->chunks[0] == NULL || (GGML_VBUFFER_MAX_CHUNKS > 1 && b->buffers[j]->chunks[1] != NULL)) {
+                continue;
+            }
+            const size_t size_a = ggml_vbuffer_size(a->buffers[i]);
+            const size_t size_b = ggml_vbuffer_size(b->buffers[j]);
+            if (size_a >= size_b) {
+                struct vbuffer * old_b = b->buffers[j];
+                struct vbuffer * keep  = a->buffers[i];
+                keep->ref_count++;
+                for (int k = 0; k < b->n_buffers; k++) {
+                    if (b->buffers[k] == old_b) {
+                        b->buffers[k] = keep;
+                    }
+                }
+                ggml_vbuffer_free(old_b);
+            } else {
+                struct vbuffer * old_a = a->buffers[i];
+                struct vbuffer * keep  = b->buffers[j];
+                keep->ref_count++;
+                for (int k = 0; k < a->n_buffers; k++) {
+                    if (a->buffers[k] == old_a) {
+                        a->buffers[k] = keep;
+                    }
+                }
+                ggml_vbuffer_free(old_a);
+            }
+            shared = true;
+            break;
+        }
+    }
+    return shared;
 }
 
 // utils

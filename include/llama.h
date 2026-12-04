@@ -1142,6 +1142,9 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // Share non-host compute scratch buffers between two sequential contexts (e.g., target and draft)
+    LLAMA_API bool llama_share_compute_buffers(struct llama_context * ctx_a, struct llama_context * ctx_b);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
