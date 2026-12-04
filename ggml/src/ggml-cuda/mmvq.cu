@@ -559,12 +559,6 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q8_0:
                     return 8;
                 case GGML_TYPE_Q6_K:
-                    return 4;
-                case GGML_TYPE_Q4_K:
-                    return 2;
-                case GGML_TYPE_IQ4_XS:
-                    return 4;
-                case GGML_TYPE_IQ3_S:
                     return 2;
                 case GGML_TYPE_IQ4_NL:
                     return 8;
@@ -1276,7 +1270,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } else if (GGML_CUDA_CC_IS_RDNA(cc)) {
             static const int rdna3_q8_small_k = [] {
                 const char * v = std::getenv("GGML_RDNA3_Q8_SMALL_K");
-                return v ? std::atoi(v) : 2;
+                return v ? std::atoi(v) : 4;
             }();
             if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 && c_ncols_dst == 1 && rdna3_q8_small_k > 0) {
                 if (rdna3_q8_small_k == 1) {
@@ -1284,6 +1278,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 } else if (rdna3_q8_small_k == 2) {
                     use = (blocks_per_row_x < nwarps * blocks_per_iter_1warp) ||
                           (blocks_per_row_x == nwarps * blocks_per_iter_1warp && nrows_x >= 2048);
+                } else if (rdna3_q8_small_k == 4) {
+                    use = (blocks_per_row_x < nwarps * blocks_per_iter_1warp) ||
+                          (blocks_per_row_x == nwarps * blocks_per_iter_1warp && nrows_x >= 512);
                 } else {
                     use = ncols_x <= 4096 && nrows_x >= 1024;
                 }
