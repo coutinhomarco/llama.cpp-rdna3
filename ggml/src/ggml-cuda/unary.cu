@@ -341,6 +341,63 @@ void ggml_cuda_op_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_relu>(ctx, dst);
 }
 
+#ifdef GGML_USE_HIP
+static __global__ __launch_bounds__(256) void rdna3_shgate_sigmoid_f32(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        const int64_t ne00_4,
+        const int64_t nb1_f32) {
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float4 * w4 = reinterpret_cast<const float4 *>(w);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + tok * nb1_f32);
+
+    float sum = 0.0f;
+    for (int64_t i = tid; i < ne00_4; i += 256) {
+        const float4 wv = w4[i];
+        const float4 xv = x4[i];
+        sum = __fmaf_rn(wv.x, xv.x, sum);
+        sum = __fmaf_rn(wv.y, xv.y, sum);
+        sum = __fmaf_rn(wv.z, xv.z, sum);
+        sum = __fmaf_rn(wv.w, xv.w, sum);
+    }
+
+    sum = warp_reduce_sum<32>(sum);
+    __shared__ float smem[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        smem[warp] = sum;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum<8>(v);
+        if (lane == 0) {
+            dst[tok] = 1.0f / (1.0f + expf(-v));
+        }
+    }
+}
+#endif
+
+void ggml_cuda_op_shgate_sigmoid_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_node, ggml_tensor * sig_node) {
+#ifdef GGML_USE_HIP
+    const ggml_tensor * w = mm_node->src[0];
+    const ggml_tensor * x = mm_node->src[1];
+    ctx.rdna3_cache.invalidate_range(sig_node->data, ggml_nbytes(sig_node));
+    rdna3_shgate_sigmoid_f32<<<dim3(int(x->ne[1])), 256, 0, ctx.stream()>>>(
+        static_cast<const float *>(w->data),
+        static_cast<const float *>(x->data),
+        static_cast<float *>(sig_node->data),
+        w->ne[0] / 4,
+        x->nb[1] / sizeof(float));
+#else
+    GGML_UNUSED_VARS(ctx, mm_node, sig_node);
+#endif
+}
+
 void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
 }

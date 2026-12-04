@@ -2477,6 +2477,29 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Fuse MUL_MAT(F32, ne01==1, ne11<=8) + SIGMOID (Qwen4 shared-expert gate)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY }, { GGML_UNARY_OP_SIGMOID })) {
+        static const bool fuse_shgate = []() {
+            const char * env = std::getenv("GGML_RDNA3_FUSE_SHGATE");
+            return !env || env[0] != '0';
+        }();
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (fuse_shgate && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+            const ggml_tensor * mm_node  = cgraph->nodes[i];
+            ggml_tensor *       sig_node = cgraph->nodes[i + 1];
+            const ggml_tensor * w        = mm_node->src[0];
+            const ggml_tensor * x        = mm_node->src[1];
+            if (w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && sig_node->type == GGML_TYPE_F32 &&
+                    mm_node->ne[0] == 1 && mm_node->ne[1] >= 1 && mm_node->ne[1] <= 8 &&
+                    mm_node->ne[2] == 1 && mm_node->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                    (w->ne[0] % 4) == 0 && ggml_is_contiguous(w) &&
+                    x->nb[0] == sizeof(float) && ggml_is_contiguous(sig_node)) {
+                ggml_cuda_op_shgate_sigmoid_f32(*cuda_ctx, mm_node, sig_node);
+                return 1;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
         return 4;
