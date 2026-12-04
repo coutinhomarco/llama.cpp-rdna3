@@ -1017,6 +1017,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
 #endif
     }
+#ifdef GGML_USE_HIP
+    rdna3_cache.destroy();
+#endif
 }
 
 
@@ -3385,6 +3388,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+#ifdef GGML_USE_HIP
+            {
+                static const bool act_cache_env = [] {
+                    const char * s = std::getenv("GGML_RDNA3_ACT_CACHE");
+                    return !s || strcmp(s, "0") != 0;
+                }();
+                const bool can_cache = act_cache_env &&
+                    ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3 &&
+                    stream_ctx.concurrent_events.empty();
+                cuda_ctx->rdna3_cache.reset(can_cache);
+            }
+            const auto rdna3_invalidate_node = [&](const ggml_tensor * t) {
+                if (!cuda_ctx->rdna3_cache.enabled || !t || ggml_cuda_is_view_or_noop(t)) {
+                    return;
+                }
+                size_t span = ggml_nbytes(t);
+                if (t->ne[3] > 0) {
+                    span = std::max(span, size_t(t->nb[3]) * size_t(t->ne[3]));
+                }
+                cuda_ctx->rdna3_cache.invalidate_range(t->data, span);
+            };
+#endif
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3445,6 +3471,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+#ifdef GGML_USE_HIP
+                    for (int k = 0; k <= nodes_to_skip; ++k) {
+                        rdna3_invalidate_node(cgraph->nodes[i + k]);
+                    }
+#endif
                     i += nodes_to_skip;
                     continue;
                 }
@@ -3470,6 +3501,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+#ifdef GGML_USE_HIP
+                rdna3_invalidate_node(node);
+#endif
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -3478,7 +3512,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 
 #ifdef USE_CUDA_GRAPH
-        if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+    #ifdef GGML_USE_HIP
+    {
+        static const bool act_cache_env = [] {
+            const char * s = std::getenv("GGML_RDNA3_ACT_CACHE");
+            return !s || strcmp(s, "0") != 0;
+        }();
+        if (act_cache_env && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3) {
+            cuda_ctx->rdna3_cache.ensure_allocated(cuda_ctx->device);
+        }
+    }
+#endif
+    if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
 
             // drop the chunks left over from a longer graph
@@ -3576,6 +3621,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+#ifdef GGML_USE_HIP
+    {
+        static const bool act_cache_env = [] {
+            const char * s = std::getenv("GGML_RDNA3_ACT_CACHE");
+            return !s || strcmp(s, "0") != 0;
+        }();
+        if (act_cache_env && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3) {
+            cuda_ctx->rdna3_cache.ensure_allocated(cuda_ctx->device);
+        }
+    }
+#endif
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {

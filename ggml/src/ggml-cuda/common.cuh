@@ -1538,6 +1538,115 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+#ifdef GGML_USE_HIP
+    struct rdna3_act_cache {
+        static constexpr int    MAX_SLOTS  = 16;
+        static constexpr size_t SLOT_BYTES = 262144; // 256 KiB per slot (4 MiB total)
+
+        struct Entry {
+            const void * src_ptr   = nullptr;
+            size_t       src_bytes = 0;
+            int64_t      ne0       = 0;
+            int64_t      ne1       = 0;
+            size_t       nb1       = 0;
+            uint8_t      is_panel  = 0;
+            bool         valid     = false;
+        };
+
+        char * base      = nullptr;
+        Entry  entries[MAX_SLOTS];
+        int    next_slot = 0;
+        bool   enabled   = false;
+
+        void ensure_allocated(int dev) {
+            if (!base) {
+                ggml_cuda_set_device(dev);
+                if (cudaMalloc(&base, size_t(MAX_SLOTS) * SLOT_BYTES) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    base = nullptr;
+                }
+            }
+        }
+
+        void reset(bool enable) {
+            enabled   = enable && (base != nullptr);
+            next_slot = 0;
+            for (int i = 0; i < MAX_SLOTS; ++i) {
+                entries[i].valid = false;
+            }
+        }
+
+        void invalidate_range(const void * ptr, size_t nbytes) {
+            if (!enabled || !ptr || nbytes == 0) {
+                return;
+            }
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr);
+            const uintptr_t hi = lo + nbytes;
+            for (int i = 0; i < MAX_SLOTS; ++i) {
+                if (!entries[i].valid) {
+                    continue;
+                }
+                const uintptr_t elo = reinterpret_cast<uintptr_t>(entries[i].src_ptr);
+                const uintptr_t ehi = elo + entries[i].src_bytes;
+                if (lo < ehi && elo < hi) {
+                    entries[i].valid = false;
+                }
+            }
+        }
+
+        char * lookup(const void * src_ptr, int64_t ne0, int64_t ne1, size_t nb1, uint8_t is_panel) const {
+            if (!enabled || !base) {
+                return nullptr;
+            }
+            for (int i = 0; i < MAX_SLOTS; ++i) {
+                const Entry & e = entries[i];
+                if (e.valid && e.src_ptr == src_ptr && e.ne0 == ne0 && e.ne1 == ne1 &&
+                    e.nb1 == nb1 && e.is_panel == is_panel) {
+                    return base + size_t(i) * SLOT_BYTES;
+                }
+            }
+            return nullptr;
+        }
+
+        char * allocate(const void * src_ptr, size_t src_bytes, int64_t ne0, int64_t ne1, size_t nb1,
+                        uint8_t is_panel, size_t needed_bytes) {
+            if (!enabled || !base || needed_bytes > SLOT_BYTES) {
+                return nullptr;
+            }
+            for (int i = 0; i < MAX_SLOTS; ++i) {
+                const Entry & e = entries[i];
+                if (e.valid && e.src_ptr == src_ptr && e.ne0 == ne0 && e.ne1 == ne1 &&
+                    e.nb1 == nb1 && e.is_panel == is_panel) {
+                    return base + size_t(i) * SLOT_BYTES;
+                }
+            }
+            int slot = -1;
+            for (int k = 0; k < MAX_SLOTS; ++k) {
+                const int idx = (next_slot + k) % MAX_SLOTS;
+                if (!entries[idx].valid) {
+                    slot = idx;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                slot = next_slot;
+            }
+            next_slot     = (slot + 1) % MAX_SLOTS;
+            entries[slot] = Entry{ src_ptr, src_bytes, ne0, ne1, nb1, is_panel, true };
+            return base + size_t(slot) * SLOT_BYTES;
+        }
+
+        void destroy() {
+            if (base) {
+                (void) cudaFree(base);
+                base = nullptr;
+            }
+        }
+    };
+
+    rdna3_act_cache rdna3_cache;
+#endif
 };
 
 struct ggml_cuda_mm_fusion_args_host {

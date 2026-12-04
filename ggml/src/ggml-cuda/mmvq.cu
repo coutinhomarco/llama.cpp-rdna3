@@ -708,6 +708,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ncols_dst == 1 && small_k) {
+        return nwarps;
+    }
     return 1;
 }
 
@@ -1261,9 +1264,25 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
                 use = false;
             }
+        } else if (GGML_CUDA_CC_IS_RDNA(cc)) {
+            static const int rdna3_q8_small_k = [] {
+                const char * v = std::getenv("GGML_RDNA3_Q8_SMALL_K");
+                return v ? std::atoi(v) : 2;
+            }();
+            if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 && c_ncols_dst == 1 && rdna3_q8_small_k > 0) {
+                if (rdna3_q8_small_k == 1) {
+                    use = blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+                } else if (rdna3_q8_small_k == 2) {
+                    use = (blocks_per_row_x < nwarps * blocks_per_iter_1warp) ||
+                          (blocks_per_row_x == nwarps * blocks_per_iter_1warp && nrows_x >= 2048);
+                } else {
+                    use = ncols_x <= 4096 && nrows_x >= 1024;
+                }
+            } else {
+                use = false;
+            }
         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
-                (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
-                GGML_CUDA_CC_IS_RDNA(cc)) {
+                (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end())) {
             use = false;
         }
 
@@ -1642,12 +1661,38 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t q8_bytes = size_t(ne13) * size_t(ne12) * size_t(ne11) * size_t(ne10_padded) * sizeof(block_q8_1) / QK8_1;
+    ggml_cuda_pool_alloc<char> owned(ctx.pool());
+    char * src1_q8_1_ptr = nullptr;
+    bool need_quantize = true;
+#ifdef GGML_USE_HIP
+    if (ctx.rdna3_cache.enabled && src1->type == GGML_TYPE_F32 &&
+            ne12 == 1 && ne13 == 1 && ne11 >= 1 && ne11 <= 8) {
+        if (char * hit = ctx.rdna3_cache.lookup(src1->data, ne10, ne11, src1->nb[1], uint8_t(0))) {
+            src1_q8_1_ptr = hit;
+            need_quantize = false;
+        } else {
+            const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src1->data);
+            const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst->data);
+            const size_t s_nb = ggml_nbytes(src1);
+            const size_t d_nb = ggml_nbytes(dst);
+            const bool overlaps_dst = (s_lo < d_lo + d_nb) && (d_lo < s_lo + s_nb);
+            if (!overlaps_dst) {
+                if (char * slot = ctx.rdna3_cache.allocate(src1->data, s_nb, ne10, ne11, src1->nb[1], uint8_t(0), q8_bytes)) {
+                    src1_q8_1_ptr = slot;
+                }
+            }
+        }
+    }
+#endif
+    if (!src1_q8_1_ptr) {
+        src1_q8_1_ptr = owned.alloc(q8_bytes);
+    }
+    if (need_quantize) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1673,7 +1718,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
