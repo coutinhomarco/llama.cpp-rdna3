@@ -2468,7 +2468,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             float scale_val = 1.0f, bias_val = 0.0f;
             memcpy(&scale_val, (const float *) scale_node->op_params + 0, sizeof(float));
             memcpy(&bias_val,  (const float *) scale_node->op_params + 1, sizeof(float));
-            if (bias_val == 0.0f && scale_val != 1.0f && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+            if (bias_val == 0.0f && scale_val != 1.0f &&
+                    mm_node->ne[1] >= 1 && mm_node->ne[1] <= 4 &&
+                    ggml_cuda_should_use_mmvq(mm_node->src[0]->type, cc, mm_node->src[1]->ne[1]) &&
+                    (mm_node->src[1]->type == GGML_TYPE_F32 || mm_node->src[1]->type == GGML_TYPE_BF16) &&
+                    mm_node->type == GGML_TYPE_F32) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.dst_scale = scale_val;
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm_node->src[0], mm_node->src[1], nullptr, scale_node, &fusion_data);
