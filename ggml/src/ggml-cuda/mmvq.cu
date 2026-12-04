@@ -559,15 +559,18 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q8_0:
                     return 8;
                 case GGML_TYPE_Q6_K:
+                    return 4;
+                case GGML_TYPE_Q4_K:
+                    return 2;
+                case GGML_TYPE_IQ4_XS:
+                    return 4;
+                case GGML_TYPE_IQ3_S:
                     return 2;
                 case GGML_TYPE_IQ4_NL:
                     return 8;
                 default:
                     return 1;
             }
-        }
-        if (ncols_dst >= 2 && ncols_dst <= 4) {
-            return type == GGML_TYPE_Q8_0 ? 4 : 2;
         }
         return 1;
     }
@@ -716,9 +719,6 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ncols_dst == 1 && small_k) {
         return nwarps;
-    }
-    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ncols_dst >= 2 && ncols_dst <= 4) {
-        return 2;
     }
     return 1;
 }
@@ -1422,10 +1422,6 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
-#ifdef GGML_USE_HIP
-#include "../ggml-hip/rdna3/q8-mmvq.cuh"
-#endif
-
 static void mul_mat_vec_q_switch_type(
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -1434,18 +1430,6 @@ static void mul_mat_vec_q_switch_type(
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride, cudaStream_t stream) {
-#ifdef GGML_USE_HIP
-    if (type_x == GGML_TYPE_Q8_0 && ncols_dst == 1 && !ids &&
-            !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
-            !fusion.shared_up && !fusion.shared_gate &&
-            nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
-            nsamples_x == 1 && nsamples_dst == 1 &&
-            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_RDNA3) {
-        if (rdna3_q8_mmvq::dispatch(vx, vy, dst, ncols_x, nrows_x, stride_row_x, stream)) {
-            return;
-        }
-    }
-#endif
     switch (type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q1_0>

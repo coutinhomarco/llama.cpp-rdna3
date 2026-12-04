@@ -3502,7 +3502,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
 #ifdef GGML_USE_HIP
-                rdna3_invalidate_node(node);
+                if (node->op != GGML_OP_DSV4_HC_PRE) {
+                    rdna3_invalidate_node(node);
+                }
 #endif
 
                 if (!is_concurrent_event_active) {
