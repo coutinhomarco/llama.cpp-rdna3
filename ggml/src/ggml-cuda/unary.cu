@@ -242,7 +242,94 @@ void ggml_cuda_op_gelu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     ggml_cuda_op_unary<op_gelu_quick>(ctx, dst);
 }
 
+#ifdef GGML_USE_HIP
+static __global__ __launch_bounds__(256) void rdna3_silu_q8_256(
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_out,
+        const int64_t s01) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int tok  = blockIdx.x;
+
+    const float val = x[int64_t(tok) * s01 + tid];
+    const float y   = val / (1.0f + expf(-val));
+    dst[int64_t(tok) * 256 + tid] = y;
+
+    float amax = fabsf(y);
+    float qsum = y;
+    amax = warp_reduce_max<32>(amax);
+    qsum = warp_reduce_sum<32>(qsum);
+    const float d   = amax / 127.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    const int blk = tok * 16 + (tid >> 5);
+    q8_out[blk].qs[lane] = (int8_t) lrintf(y * inv);
+    if (lane == 0) {
+        q8_out[blk].ds = make_half2(__float2half(d), __float2half(qsum));
+    }
+
+    const int pad_blk = tok * 16 + 8 + (tid >> 5);
+    q8_out[pad_blk].qs[lane] = 0;
+    if (lane == 0) {
+        q8_out[pad_blk].ds = make_half2(__float2half(0.0f), __float2half(0.0f));
+    }
+}
+
+static __global__ __launch_bounds__(512) void rdna3_silu_mul_q8_512(
+        const float * __restrict__ u,
+        const float * __restrict__ o,
+        float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_out,
+        const int64_t su1,
+        const int64_t so1) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int tok  = blockIdx.x;
+
+    const float uv = u[int64_t(tok) * su1 + tid];
+    const float ov = o[int64_t(tok) * so1 + tid];
+    const float y  = (uv / (1.0f + expf(-uv))) * ov;
+    dst[int64_t(tok) * 512 + tid] = y;
+
+    float amax = fabsf(y);
+    float qsum = y;
+    amax = warp_reduce_max<32>(amax);
+    qsum = warp_reduce_sum<32>(qsum);
+    const float d   = amax / 127.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+    const int blk = tok * 16 + (tid >> 5);
+    q8_out[blk].qs[lane] = (int8_t) lrintf(y * inv);
+    if (lane == 0) {
+        q8_out[blk].ds = make_half2(__float2half(d), __float2half(qsum));
+    }
+}
+#endif
+
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#ifdef GGML_USE_HIP
+    if (ctx.rdna3_cache.enabled) {
+        ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+        const ggml_tensor * src0 = dst->src[0];
+        if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_RDNA3 &&
+                src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                src0->ne[0] == 256 && src0->ne[1] >= 1 && src0->ne[1] <= 8 &&
+                src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                src0->nb[0] == sizeof(float) && ggml_is_contiguous(dst)) {
+            const size_t q8_bytes = size_t(dst->ne[1]) * 16 * sizeof(block_q8_1);
+            if (char * slot = ctx.rdna3_cache.allocate(
+                    dst->data, ggml_nbytes(dst), 256, dst->ne[1], dst->nb[1], uint8_t(0), q8_bytes)) {
+                rdna3_silu_q8_256<<<dim3(int(dst->ne[1])), 256, 0, ctx.stream()>>>(
+                    static_cast<const float *>(src0->data),
+                    static_cast<float *>(dst->data),
+                    reinterpret_cast<block_q8_1 *>(slot),
+                    src0->nb[1] / sizeof(float));
+                return;
+            }
+        }
+    }
+#endif
     ggml_cuda_op_unary<op_silu>(ctx, dst);
 }
 
@@ -764,6 +851,34 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
+#ifdef GGML_USE_HIP
+            if (ctx.rdna3_cache.enabled) {
+                ctx.rdna3_cache.invalidate_range(mul_node->data, ggml_nbytes(mul_node));
+                const ggml_tensor * unary_src = unary_node->src[0];
+                const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+                if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_RDNA3 &&
+                        unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 &&
+                        mul_node->type == GGML_TYPE_F32 &&
+                        mul_node->ne[0] == 512 && mul_node->ne[1] >= 1 && mul_node->ne[1] <= 8 &&
+                        mul_node->ne[2] == 1 && mul_node->ne[3] == 1 &&
+                        ggml_is_contiguous_1(unary_src) && unary_src->nb[0] == sizeof(float) &&
+                        ggml_is_contiguous_1(other_src) && other_src->nb[0] == sizeof(float) &&
+                        ggml_are_same_shape(unary_src, other_src) && ggml_is_contiguous(mul_node)) {
+                    const size_t q8_bytes = size_t(mul_node->ne[1]) * 16 * sizeof(block_q8_1);
+                    if (char * slot = ctx.rdna3_cache.allocate(
+                            mul_node->data, ggml_nbytes(mul_node), 512, mul_node->ne[1], mul_node->nb[1], uint8_t(0), q8_bytes)) {
+                        rdna3_silu_mul_q8_512<<<dim3(int(mul_node->ne[1])), 512, 0, ctx.stream()>>>(
+                            static_cast<const float *>(unary_src->data),
+                            static_cast<const float *>(other_src->data),
+                            static_cast<float *>(mul_node->data),
+                            reinterpret_cast<block_q8_1 *>(slot),
+                            unary_src->nb[1] / sizeof(float),
+                            other_src->nb[1] / sizeof(float));
+                        return;
+                    }
+                }
+            }
+#endif
             ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
             break;
         case GGML_UNARY_OP_SIGMOID:
@@ -793,4 +908,39 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     } else {
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
     }
+}
+
+static __global__ void sigmoid_mul_add_f32(
+        const float * __restrict__ gate_in,
+        const float * __restrict__ x,
+        const float * __restrict__ resid,
+        float * __restrict__ dst,
+        const int64_t ne0,
+        const int64_t nt) {
+    const int64_t ir = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t nr = ne0 * nt;
+    if (ir >= nr) {
+        return;
+    }
+    const int64_t tok = ir / ne0;
+    const float g = 1.0f / (1.0f + expf(-gate_in[tok]));
+    dst[ir] = resid[ir] + x[ir] * g;
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx, ggml_tensor * sigmoid_node, ggml_tensor * mul_node, ggml_tensor * add_node) {
+    const ggml_tensor * gate_in = sigmoid_node->src[0];
+    const ggml_tensor * x       = (mul_node->src[0] == sigmoid_node) ? mul_node->src[1] : mul_node->src[0];
+    const ggml_tensor * resid   = (add_node->src[0] == mul_node) ? add_node->src[1] : add_node->src[0];
+
+    const int64_t ne0 = x->ne[0];
+    const int64_t nt  = x->ne[1];
+    const int64_t nr  = ne0 * nt;
+    const int block_size = 256;
+    const int64_t grid   = (nr + block_size - 1) / block_size;
+    sigmoid_mul_add_f32<<<dim3(int(grid)), block_size, 0, ctx.stream()>>>(
+        static_cast<const float *>(gate_in->data),
+        static_cast<const float *>(x->data),
+        static_cast<const float *>(resid->data),
+        static_cast<float *>(add_node->data),
+        ne0, nt);
 }

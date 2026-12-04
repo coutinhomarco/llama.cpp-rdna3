@@ -3472,7 +3472,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
 #ifdef GGML_USE_HIP
-                    if (!(nodes_to_skip == 1 && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->op == GGML_OP_MUL)) {
+                    const bool skip_rdna3_inv =
+                        (nodes_to_skip == 1 && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->op == GGML_OP_MUL) ||
+                        (nodes_to_skip == 1 && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU && cgraph->nodes[i + 1]->op == GGML_OP_MUL);
+                    if (!skip_rdna3_inv) {
                         for (int k = 0; k <= nodes_to_skip; ++k) {
                             rdna3_invalidate_node(cgraph->nodes[i + k]);
                         }
@@ -3504,7 +3507,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
 #ifdef GGML_USE_HIP
-                if (node->op != GGML_OP_DSV4_HC_PRE) {
+                if (node->op != GGML_OP_DSV4_HC_PRE &&
+                        !(node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU)) {
                     rdna3_invalidate_node(node);
                 }
 #endif

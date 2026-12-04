@@ -1150,6 +1150,32 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    std::initializer_list<enum ggml_op> sigmoid_mul_add_ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+    if (is_equal(sigmoid_mul_add_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+        const ggml_tensor * mul     = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add     = cgraph->nodes[node_idx + 2];
+        if (ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID) {
+            const ggml_tensor * gate_in = sigmoid->src[0];
+            const ggml_tensor * x     = (mul->src[0] == sigmoid) ? mul->src[1] : (mul->src[1] == sigmoid ? mul->src[0] : nullptr);
+            const ggml_tensor * resid = (add->src[0] == mul)     ? add->src[1] : (add->src[1] == mul     ? add->src[0] : nullptr);
+            if (x && resid &&
+                    gate_in->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+                    resid->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(gate_in) && ggml_is_contiguous(x) &&
+                    ggml_is_contiguous(resid) && ggml_is_contiguous(add) &&
+                    gate_in->ne[0] == 1 && gate_in->ne[1] == x->ne[1] &&
+                    gate_in->ne[2] == 1 && gate_in->ne[3] == 1 &&
+                    x->ne[2] == 1 && x->ne[3] == 1 &&
+                    ggml_are_same_shape(x, resid) && ggml_are_same_shape(x, add)) {
+                int out_nodes[] = { node_idx + 2 };
+                return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 1);
+            }
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -2472,6 +2498,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
