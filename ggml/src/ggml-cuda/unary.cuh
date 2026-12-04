@@ -45,6 +45,16 @@ void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_shgate_sigmoid_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_node, ggml_tensor * sig_node);
 
+void ggml_cuda_op_dflash2_conv_k2_f32(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hidden,
+        const ggml_tensor * dynamic,
+        const ggml_tensor * base,
+        ggml_tensor * dst,
+        int64_t block_size,
+        int64_t group_size,
+        int side);
+
 void ggml_cuda_op_hardsigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_exp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

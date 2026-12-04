@@ -398,6 +398,154 @@ void ggml_cuda_op_shgate_sigmoid_f32(ggml_backend_cuda_context & ctx, const ggml
 #endif
 }
 
+#ifdef GGML_USE_HIP
+__launch_bounds__(256, 4)
+static __global__ void rdna3_shgate_sigmoid_mul_add_f32(
+        const float * __restrict__ w,
+        const float * x,
+        const float * shexp,
+        const float * moe,
+        float * dst,
+        const int64_t ne00_4,
+        const int64_t x_nb1_f32,
+        const int64_t shexp_nb1_f32,
+        const int64_t moe_nb1_f32,
+        const int64_t dst_nb1_f32) {
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float4 * w4 = reinterpret_cast<const float4 *>(w);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + tok * x_nb1_f32);
+
+    float sum = 0.0f;
+    for (int64_t i = tid; i < ne00_4; i += 256) {
+        const float4 wv = w4[i];
+        const float4 xv = x4[i];
+        sum = __fmaf_rn(wv.x, xv.x, sum);
+        sum = __fmaf_rn(wv.y, xv.y, sum);
+        sum = __fmaf_rn(wv.z, xv.z, sum);
+        sum = __fmaf_rn(wv.w, xv.w, sum);
+    }
+
+    sum = warp_reduce_sum<32>(sum);
+    __shared__ float smem[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        smem[warp] = sum;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum<8>(v);
+        if (lane == 0) {
+            smem[0] = 1.0f / (1.0f + expf(-v));
+        }
+    }
+    __syncthreads();
+
+    const float g = smem[0];
+    const float4 * s4 = reinterpret_cast<const float4 *>(shexp + tok * shexp_nb1_f32);
+    const float4 * m4 = reinterpret_cast<const float4 *>(moe   + tok * moe_nb1_f32);
+    float4 *       d4 = reinterpret_cast<float4 *>(dst         + tok * dst_nb1_f32);
+    for (int64_t i = tid; i < ne00_4; i += 256) {
+        const float4 sv = s4[i];
+        const float4 mv = m4[i];
+        float4 out;
+        out.x = __fadd_rn(mv.x, __fmul_rn(sv.x, g));
+        out.y = __fadd_rn(mv.y, __fmul_rn(sv.y, g));
+        out.z = __fadd_rn(mv.z, __fmul_rn(sv.z, g));
+        out.w = __fadd_rn(mv.w, __fmul_rn(sv.w, g));
+        d4[i] = out;
+    }
+}
+#endif
+
+void ggml_cuda_op_shgate_sigmoid_mul_add_f32(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm_node,
+        const ggml_tensor * shexp,
+        const ggml_tensor * moe,
+        ggml_tensor * dst) {
+#ifdef GGML_USE_HIP
+    const ggml_tensor * w = mm_node->src[0];
+    const ggml_tensor * x = mm_node->src[1];
+    ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+    rdna3_shgate_sigmoid_mul_add_f32<<<dim3(int(x->ne[1])), 256, 0, ctx.stream()>>>(
+        static_cast<const float *>(w->data),
+        static_cast<const float *>(x->data),
+        static_cast<const float *>(shexp->data),
+        static_cast<const float *>(moe->data),
+        static_cast<float *>(dst->data),
+        w->ne[0] / 4,
+        x->nb[1] / sizeof(float),
+        shexp->nb[1] / sizeof(float),
+        moe->nb[1] / sizeof(float),
+        dst->nb[1] / sizeof(float));
+#else
+    GGML_UNUSED_VARS(ctx, mm_node, shexp, moe, dst);
+#endif
+}
+
+#ifdef GGML_USE_HIP
+__launch_bounds__(256, 4)
+static __global__ void rdna3_dflash2_conv_k2_f32(
+        const float * __restrict__ hidden,
+        const float * __restrict__ dynamic,
+        const float * __restrict__ base,
+        float * __restrict__ dst,
+        const int H,
+        const int n_tokens,
+        const int block_size,
+        const int group_size,
+        const int n_groups,
+        const int side) {
+    const int h   = blockIdx.x * 256 + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (h >= H || tok >= n_tokens) {
+        return;
+    }
+    const int t = tok % block_size;
+    const int g = h / group_size;
+    const float * dyn_tok  = dynamic + (size_t) tok * (4 * n_groups) + (size_t) side * (2 * n_groups);
+    const float * base_s   = base    + (size_t) side * (2 * H);
+
+    const float w0 = dyn_tok[g] + base_s[h];
+    float acc = hidden[(size_t) tok * H + h] * w0;
+    if (t > 0) {
+        const float w1 = dyn_tok[n_groups + g] + base_s[H + h];
+        acc += hidden[(size_t) (tok - 1) * H + h] * w1;
+    }
+    dst[(size_t) tok * H + h] = acc;
+}
+#endif
+
+void ggml_cuda_op_dflash2_conv_k2_f32(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hidden,
+        const ggml_tensor * dynamic,
+        const ggml_tensor * base,
+        ggml_tensor * dst,
+        int64_t block_size,
+        int64_t group_size,
+        int side) {
+#ifdef GGML_USE_HIP
+    const int H        = (int) hidden->ne[0];
+    const int n_tokens = (int) hidden->ne[1];
+    const int n_groups = (int) (H / group_size);
+    ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+    const dim3 grid((H + 255) / 256, n_tokens);
+    rdna3_dflash2_conv_k2_f32<<<grid, 256, 0, ctx.stream()>>>(
+        static_cast<const float *>(hidden->data),
+        static_cast<const float *>(dynamic->data),
+        static_cast<const float *>(base->data),
+        static_cast<float *>(dst->data),
+        H, n_tokens, (int) block_size, (int) group_size, n_groups, side);
+#else
+    GGML_UNUSED_VARS(ctx, hidden, dynamic, base, dst, block_size, group_size, side);
+#endif
+}
+
 void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
 }

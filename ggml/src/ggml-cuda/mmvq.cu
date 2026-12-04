@@ -571,6 +571,14 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
+        if (ncols_dst >= 2 && ncols_dst <= 4 && halve_iters) {
+            if (type == GGML_TYPE_Q8_0) {
+                return 4;
+            }
+            if (type == GGML_TYPE_Q6_K) {
+                return 2;
+            }
+        }
         return 1;
     }
     if (table_id == MMVQ_PARAMETERS_RDNA1) {
@@ -1373,7 +1381,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
             }
         } break;
         case 2: {
-            constexpr int c_ncols_dst = 2;
+            static constexpr int c_ncols_dst = 2;
+            constexpr bool is_rdna3_b4_wide = (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
+            if constexpr (is_rdna3_b4_wide) {
+                static const bool b4_wide = [] {
+                    const char * e = std::getenv("GGML_RDNA3_MMVQ_B4_WIDE");
+                    return !e || e[0] != '0';
+                }();
+                if (table_id == MMVQ_PARAMETERS_RDNA3_0 && b4_wide) {
+                    const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1381,7 +1404,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 3: {
-            constexpr int c_ncols_dst = 3;
+            static constexpr int c_ncols_dst = 3;
+            constexpr bool is_rdna3_b4_wide = (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
+            if constexpr (is_rdna3_b4_wide) {
+                static const bool b4_wide = [] {
+                    const char * e = std::getenv("GGML_RDNA3_MMVQ_B4_WIDE");
+                    return !e || e[0] != '0';
+                }();
+                if (table_id == MMVQ_PARAMETERS_RDNA3_0 && b4_wide) {
+                    const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1389,7 +1427,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
         case 4: {
-            constexpr int c_ncols_dst = 4;
+            static constexpr int c_ncols_dst = 4;
+            constexpr bool is_rdna3_b4_wide = (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);
+            if constexpr (is_rdna3_b4_wide) {
+                static const bool b4_wide = [] {
+                    const char * e = std::getenv("GGML_RDNA3_MMVQ_B4_WIDE");
+                    return !e || e[0] != '0';
+                }();
+                if (table_id == MMVQ_PARAMETERS_RDNA3_0 && b4_wide) {
+                    const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, true);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         dims.first, dims.second, 0, ids_stride, stream);
+                    break;
+                }
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
