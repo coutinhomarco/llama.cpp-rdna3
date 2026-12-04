@@ -235,6 +235,14 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     return true;
 }
 
+static bool rdna3_fuse_mmq_glu_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_RDNA3_FUSE_MMQ_GLU");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
 // Buffer- and batch-size independent, so graph_optimize produces the same graph topology for every ubatch size (see #29986).
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
@@ -264,8 +272,9 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+    // NVIDIA Turing+ and AMD RDNA3 (WMMA_256B): the fused write-back relies on the MMA accumulator layout.
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return turing_mma_available(cc) || (GGML_CUDA_CC_IS_RDNA3(cc) && rdna3_fuse_mmq_glu_enabled());
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
