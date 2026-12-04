@@ -798,31 +798,38 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const char * env = std::getenv("GGML_RDNA3_QSA_ROWS");
             return !env || env[0] != '0';
         }();
-        if (use_qsa_rows && GGML_CUDA_CC_IS_RDNA3_0(cc) && n_batch >= 1 && n_batch <= 4) {
+        if (use_qsa_rows && GGML_CUDA_CC_IS_RDNA3_0(cc) && n_batch >= 1 && n_batch <= 8) {
             constexpr int K_VECS_PER_WARP = 8;
             constexpr int WARPS_PER_BLOCK = 8;
             constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
             dim3 block(32, WARPS_PER_BLOCK);
             int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
             dim3 grid(num_kv_blocks, 1, n_stream);
-            auto launch_nq = [&](auto nq_tag) {
-                constexpr int NQ = decltype(nq_tag)::value;
-                switch (k->type) {
-                    case GGML_TYPE_F16:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F16,  NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_Q4_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_0, NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_Q4_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_1, NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_Q5_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_Q5_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_1, NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_Q8_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q8_0, NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_BF16: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_BF16, NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    case GGML_TYPE_F32:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F32,  NQ><<<grid, block, 0, ctx.stream()>>>((const float *)q->data, (const char *)k->data, (const float *)w->data, (const half *)m->data, (float *)dst->data, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
-                    default: GGML_ABORT("fatal error");
-                }
-            };
-            if      (n_batch == 1) launch_nq(std::integral_constant<int, 1>{});
-            else if (n_batch == 2) launch_nq(std::integral_constant<int, 2>{});
-            else if (n_batch == 3) launch_nq(std::integral_constant<int, 3>{});
-            else                   launch_nq(std::integral_constant<int, 4>{});
+            for (int64_t b0 = 0; b0 < n_batch; b0 += 4) {
+                const int chunk = (int) std::min<int64_t>(4, n_batch - b0);
+                const float * q_ptr   = (const float *) ((const char *) q->data   + b0 * nbq2);
+                const float * w_ptr   = (const float *) ((const char *) w->data   + b0 * nbw1);
+                const half  * m_ptr   = (const half  *) ((const char *) m->data   + b0 * nbm1);
+                float       * dst_ptr = (float       *) ((char       *) dst->data + b0 * nb1);
+                auto launch_nq = [&](auto nq_tag) {
+                    constexpr int NQ = decltype(nq_tag)::value;
+                    switch (k->type) {
+                        case GGML_TYPE_F16:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F16,  NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_Q4_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_Q4_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_1, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_Q5_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_Q5_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_1, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_Q8_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q8_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_BF16: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_BF16, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        case GGML_TYPE_F32:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F32,  NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, w_ptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3); break;
+                        default: GGML_ABORT("fatal error");
+                    }
+                };
+                if      (chunk == 1) launch_nq(std::integral_constant<int, 1>{});
+                else if (chunk == 2) launch_nq(std::integral_constant<int, 2>{});
+                else if (chunk == 3) launch_nq(std::integral_constant<int, 3>{});
+                else                 launch_nq(std::integral_constant<int, 4>{});
+            }
             return;
         }
 #endif
