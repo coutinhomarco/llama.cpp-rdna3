@@ -282,6 +282,25 @@ static __global__ void flash_attn_ext_vec(
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 
+#ifdef GGML_USE_HIP
+        if constexpr (!bias_indexed && !use_kv_rows) {
+            if (mask && k_VKQ_max > 2048) {
+                bool any_valid = false;
+                if (k_VKQ_0 + tid < k_VKQ_max) {
+#pragma unroll
+                    for (int j = 0; j < ncols; ++j) {
+                        if ((ncols == 1 || ic0 + j < int(ne01.z)) && isfinite(__half2float(maskh[j*ne11 + tid]))) {
+                            any_valid = true;
+                        }
+                    }
+                }
+                if (!__any(any_valid)) {
+                    continue;
+                }
+            }
+        }
+#endif
+
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
 
@@ -358,6 +377,28 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+#ifdef GGML_USE_HIP
+            if constexpr (!bias_indexed && !use_kv_rows && nthreads_V == WARP_SIZE) {
+                if (mask && k_VKQ_max > 2048) {
+                    bool any_nz = false;
+#pragma unroll
+                    for (int j = 0; j < ncols; ++j) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                        if (__half2float(KQ[j*nthreads + k]) != 0.0f) {
+                            any_nz = true;
+                        }
+#else
+                        if (KQ[j*nthreads + k] != 0.0f) {
+                            any_nz = true;
+                        }
+#endif
+                    }
+                    if (!any_nz) {
+                        continue;
+                    }
+                }
+            }
+#endif
             const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
