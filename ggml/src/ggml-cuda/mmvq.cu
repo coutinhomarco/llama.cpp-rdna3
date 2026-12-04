@@ -1270,7 +1270,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } else if (GGML_CUDA_CC_IS_RDNA(cc)) {
             static const int rdna3_q8_small_k = [] {
                 const char * v = std::getenv("GGML_RDNA3_Q8_SMALL_K");
-                return v ? std::atoi(v) : 4;
+                return v ? std::atoi(v) : 2;
             }();
             if (table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 && c_ncols_dst == 1 && rdna3_q8_small_k > 0) {
                 if (rdna3_q8_small_k == 1) {

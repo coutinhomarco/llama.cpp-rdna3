@@ -3472,11 +3472,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
 #ifdef GGML_USE_HIP
-                    for (int k = 0; k <= nodes_to_skip; ++k) {
-                        if (nodes_to_skip == 1 && k == 1 && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
-                            continue;
+                    if (!(nodes_to_skip == 1 && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->op == GGML_OP_MUL)) {
+                        for (int k = 0; k <= nodes_to_skip; ++k) {
+                            rdna3_invalidate_node(cgraph->nodes[i + k]);
                         }
-                        rdna3_invalidate_node(cgraph->nodes[i + k]);
                     }
 #endif
                     i += nodes_to_skip;
