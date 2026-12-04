@@ -858,6 +858,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    // On RDNA3 (WMMA) with quantized K/V and sparse QSA masks at long context, small batches
+    // (e.g. MTP speculative verification with Q->ne[1] = 2..8) would otherwise convert the full
+    // quantized KV cache to F16 and run a dense MMA pass. Route them to fattn-vec, which reads
+    // quantized K/V in place and skips empty sparse-mask tiles.
+    if (amd_wmma_available(cc) && can_use_vector_kernel &&
+            (ggml_is_quantized(K->type) || ggml_is_quantized(V->type)) &&
+            mask != nullptr && K->ne[1] > 2048 && ggml_get_op_params_i32(dst, 4) > 0 &&
+            Q->ne[1] <= 8 && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
+
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
