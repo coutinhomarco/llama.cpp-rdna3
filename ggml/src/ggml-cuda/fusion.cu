@@ -2455,6 +2455,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
+    // Fuse MUL_MAT_VEC_Q + SCALE (e.g. Qwen4 hc_*_down_inject * 0.25f)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE }, {})) {
+        static const bool fuse_mmvq_scale = []() {
+            const char * env = std::getenv("GGML_RDNA3_FUSE_MMVQ_SCALE");
+            return !env || env[0] != '0';
+        }();
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (fuse_mmvq_scale && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+            ggml_tensor * mm_node    = cgraph->nodes[i];
+            ggml_tensor * scale_node = cgraph->nodes[i + 1];
+            float scale_val = 1.0f, bias_val = 0.0f;
+            memcpy(&scale_val, (const float *) scale_node->op_params + 0, sizeof(float));
+            memcpy(&bias_val,  (const float *) scale_node->op_params + 1, sizeof(float));
+            if (bias_val == 0.0f && scale_val != 1.0f && ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.dst_scale = scale_val;
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm_node->src[0], mm_node->src[1], nullptr, scale_node, &fusion_data);
+                return 1;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
         return 4;
