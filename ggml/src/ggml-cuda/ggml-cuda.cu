@@ -4016,6 +4016,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const bool skip_rdna3_inv =
                         (nodes_to_skip == 1 && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 1]->op == GGML_OP_MUL) ||
                         (nodes_to_skip == 5 && node->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 5]->op == GGML_OP_MUL) ||
+                        (nodes_to_skip == 5 && node->op == GGML_OP_MUL_MAT  && cgraph->nodes[i + 5]->op == GGML_OP_MUL) ||
                         (nodes_to_skip == 1 && node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU && cgraph->nodes[i + 1]->op == GGML_OP_MUL) ||
                         (node->op == GGML_OP_SCALE && cgraph->nodes[i + nodes_to_skip]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + nodes_to_skip]) == GGML_UNARY_OP_SILU);
                     if (!skip_rdna3_inv) {

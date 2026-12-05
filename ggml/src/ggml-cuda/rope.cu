@@ -1023,3 +1023,190 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+#ifdef GGML_USE_HIP
+// Package 3C-2: Fused RMSNorm + Mul + RoPE + FWHT-256 (0-ULP exact with rms_norm_mul_rope_f32 + fwht_cuda<256>)
+template <bool has_ff>
+static __global__ __launch_bounds__(64) void rdna3_rms_norm_mul_rope_fwht256_f32(
+        const float * x, float * dst,
+        const int nchannels, const int nsamples,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s1, const int64_t s2, const int64_t s3,
+        const float eps,
+        const float * mul,
+        const int64_t mul_s01, const int64_t mul_s02, const int64_t mul_s03,
+        const uint3 mul_ncols_packed, const uint3 mul_nrows_packed,
+        const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
+        const int n_dims, const int32_t * pos,
+        const float freq_scale, const float ext_factor, const float attn_factor,
+        const rope_corr_dims corr_dims, const float theta_scale,
+        const float * freq_factors,
+        const mrope_sections sections,
+        const bool is_neox, const bool is_mrope, const bool is_imrope) {
+    constexpr int ncols = 256;
+    constexpr int block_size = 64;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    __shared__ float s_sum[32];
+    __shared__ float s_fwht[256];
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc = x + sample*s03 + channel*s02 + row*s01;
+
+            const uint32_t mul_row     = fastmodulo(row,     mul_nrows_packed);
+            const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
+            const uint32_t mul_sample  = fastmodulo(sample,  mul_nsamples_packed);
+            const float * mulc = mul + mul_sample*mul_s03 + mul_channel*mul_s02 + mul_row*mul_s01;
+
+            float tmp = 0.0f;
+            for (int col = tid; col < ncols; col += block_size) {
+                const float xi = xc[col];
+                tmp += xi * xi;
+            }
+            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+            const float scale = rsqrtf(tmp / ncols + eps);
+
+            for (int i0 = 2*tid; i0 < ncols; i0 += 2*block_size) {
+                int ix0, ix1;
+                if ((is_neox || is_mrope) && i0 < n_dims) {
+                    ix0 = i0 / 2;
+                    ix1 = i0 / 2 + n_dims / 2;
+                } else {
+                    ix0 = i0 + 0;
+                    ix1 = i0 + 1;
+                }
+
+                const float x0 = scale * xc[ix0] * mulc[fastmodulo(ix0, mul_ncols_packed)];
+                const float x1 = scale * xc[ix1] * mulc[fastmodulo(ix1, mul_ncols_packed)];
+
+                if (i0 >= n_dims) {
+                    s_fwht[ix0] = x0;
+                    s_fwht[ix1] = x1;
+                    continue;
+                }
+
+                const int pos_idx = is_mrope ? rope_mrope_pos_idx(i0, channel, nchannels, sections, is_imrope) : channel;
+                const float theta_base  = pos[pos_idx] * powf(theta_scale, i0 / 2.0f);
+                const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
+
+                float cos_theta, sin_theta;
+                rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+
+                s_fwht[ix0] = x0 * cos_theta - x1 * sin_theta;
+                s_fwht[ix1] = x0 * sin_theta + x1 * cos_theta;
+            }
+
+            __syncthreads();
+
+            if (tid < 32) {
+                constexpr int warp_size = 32;
+                constexpr int el_w = 8; // 256 / 32
+                float reg[el_w];
+#pragma unroll
+                for (int i = 0; i < el_w; ++i) {
+                    reg[i] = s_fwht[i * warp_size + tid] * 0.0625f;
+                }
+#pragma unroll
+                for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+                    for (int j = 0; j < el_w; ++j) {
+                        const float val  = reg[j];
+                        const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
+                        reg[j] = (tid & h) == 0 ? val + val2 : val2 - val;
+                    }
+                }
+#pragma unroll
+                for (int h = warp_size; h < 256; h *= 2) {
+                    const int step = h / warp_size;
+#pragma unroll
+                    for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+                        for (int k = 0; k < step; ++k) {
+                            const float a = reg[j + k];
+                            const float b = reg[j + k + step];
+                            reg[j + k]        = a + b;
+                            reg[j + k + step] = a - b;
+                        }
+                    }
+                }
+                float * dstc = dst + sample*s3 + channel*s2 + row*s1;
+#pragma unroll
+                for (int i = 0; i < el_w; ++i) {
+                    dstc[i * warp_size + tid] = reg[i];
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+void ggml_cuda_op_rms_norm_mul_rope_fwht256_fused(ggml_backend_cuda_context & ctx,
+        ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * fwht_dst) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    mrope_sections sections;
+    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+    memcpy(&sections.v,  (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
+
+    const bool is_neox   = mode & GGML_ROPE_TYPE_NEOX;
+    const bool is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+
+    const int32_t * pos = (const int32_t *) rope->src[1]->data;
+    const float * freq_factors = rope->src[2] != nullptr ? (const float *) rope->src[2]->data : nullptr;
+
+    rope_corr_dims corr_dims;
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);
+
+    const int64_t s01 = x->nb[1] / sizeof(float);
+    const int64_t s02 = x->nb[2] / sizeof(float);
+    const int64_t s03 = x->nb[3] / sizeof(float);
+    const int64_t mul_s01 = mul_src->nb[1] / sizeof(float);
+    const int64_t mul_s02 = mul_src->nb[2] / sizeof(float);
+    const int64_t mul_s03 = mul_src->nb[3] / sizeof(float);
+    const int64_t s1 = rope->nb[1] / sizeof(float);
+    const int64_t s2 = rope->nb[2] / sizeof(float);
+    const int64_t s3 = rope->nb[3] / sizeof(float);
+
+    const dim3 blocks_num(x->ne[1], MIN(x->ne[2], UINT16_MAX), MIN(x->ne[3], UINT16_MAX));
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    const uint3 mul_ncols_packed     = init_fastdiv_values(mul_src->ne[0]);
+    const uint3 mul_nrows_packed     = init_fastdiv_values(mul_src->ne[1]);
+    const uint3 mul_nchannels_packed = init_fastdiv_values(mul_src->ne[2]);
+    const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_src->ne[3]);
+
+    if (freq_factors == nullptr) {
+        rdna3_rms_norm_mul_rope_fwht256_f32<false><<<blocks_num, 64, 0, ctx.stream()>>>(
+            (const float *) x->data, (float *) fwht_dst->data,
+            x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+            (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+            mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+            n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+            freq_factors, sections, is_neox, is_mrope, is_imrope);
+    } else {
+        rdna3_rms_norm_mul_rope_fwht256_f32<true><<<blocks_num, 64, 0, ctx.stream()>>>(
+            (const float *) x->data, (float *) fwht_dst->data,
+            x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+            (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+            mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+            n_dims, pos, freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
+            freq_factors, sections, is_neox, is_mrope, is_imrope);
+    }
+}
+#endif
