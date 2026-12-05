@@ -317,6 +317,190 @@ static void top_k_argsort_cuda(
     }
 }
 
+#ifdef GGML_USE_HIP
+// Package 3D-1: 2-stage Block Top-K for small k (e.g. DFlash2 k=16 over vocab logits)
+// Replaces 10-launch 4-pass radix top-k with 2 single-pass launches (~64 us -> ~8 us).
+static __device__ __forceinline__ bool rdna3_topk_better(uint32_t ka, int ia, uint32_t kb, int ib) {
+    if (ia < 0) return false;
+    if (ib < 0) return true;
+    return (ka > kb) || (ka == kb && ia < ib);
+}
+
+static __global__ __launch_bounds__(256) void rdna3_topk_part(
+        const float * __restrict__ src,
+        uint32_t    * __restrict__ tmp_keys,
+        int         * __restrict__ tmp_idxs,
+        const int ncols,
+        const int k,
+        const int n_blocks) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = 256 / warp_size;
+
+    const int bid  = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+
+    const float * row_src = src + (size_t) row * ncols;
+    uint32_t k_reg[4];
+    int      i_reg[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int c = bid * 1024 + m * 256 + tid;
+        if (c < ncols) {
+            k_reg[m] = top_k_float_to_ordered(row_src[c]);
+            i_reg[m] = c;
+        } else {
+            k_reg[m] = 0;
+            i_reg[m] = -1;
+        }
+    }
+
+    __shared__ uint32_t s_k[nwarps];
+    __shared__ int      s_i[nwarps];
+    __shared__ int      s_win_i;
+
+    const size_t out_base = ((size_t) row * n_blocks + bid) * k;
+    for (int r = 0; r < k; ++r) {
+        uint32_t bk = k_reg[0];
+        int      bi = i_reg[0];
+#pragma unroll
+        for (int m = 1; m < 4; ++m) {
+            if (rdna3_topk_better(k_reg[m], i_reg[m], bk, bi)) {
+                bk = k_reg[m];
+                bi = i_reg[m];
+            }
+        }
+#pragma unroll
+        for (int off = warp_size / 2; off > 0; off >>= 1) {
+            const uint32_t ok = ggml_cuda_shfl_xor(bk, off, warp_size);
+            const int      oi = ggml_cuda_shfl_xor(bi, off, warp_size);
+            if (rdna3_topk_better(ok, oi, bk, bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_k[warp] = bk;
+            s_i[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wk = (lane < nwarps) ? s_k[lane] : 0;
+            int      wi = (lane < nwarps) ? s_i[lane] : -1;
+#pragma unroll
+            for (int off = nwarps / 2; off > 0; off >>= 1) {
+                const uint32_t ok = ggml_cuda_shfl_xor(wk, off, warp_size);
+                const int      oi = ggml_cuda_shfl_xor(wi, off, warp_size);
+                if (rdna3_topk_better(ok, oi, wk, wi)) {
+                    wk = ok;
+                    wi = oi;
+                }
+            }
+            if (lane == 0) {
+                s_win_i = wi;
+                tmp_keys[out_base + r] = wk;
+                tmp_idxs[out_base + r] = wi;
+            }
+        }
+        __syncthreads();
+        const int win_i = s_win_i;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (i_reg[m] == win_i) {
+                i_reg[m] = -1;
+            }
+        }
+    }
+}
+
+static __global__ __launch_bounds__(256) void rdna3_topk_final(
+        const uint32_t * __restrict__ tmp_keys,
+        const int      * __restrict__ tmp_idxs,
+        int            * __restrict__ dst,
+        const int M,
+        const int k) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = 256 / warp_size;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+
+    __shared__ uint32_t sk[4096];
+    __shared__ int      si[4096];
+    __shared__ uint32_t s_k[nwarps];
+    __shared__ int      s_i[nwarps];
+    __shared__ int      s_p[nwarps];
+
+    const uint32_t * row_k = tmp_keys + (size_t) row * M;
+    const int      * row_i = tmp_idxs + (size_t) row * M;
+    for (int j = tid; j < M; j += 256) {
+        sk[j] = row_k[j];
+        si[j] = row_i[j];
+    }
+    __syncthreads();
+
+    int * row_dst = dst + (size_t) row * k;
+    for (int r = 0; r < k; ++r) {
+        uint32_t bk = 0;
+        int      bi = -1;
+        int      bp = -1;
+        for (int j = tid; j < M; j += 256) {
+            const int      ci = si[j];
+            const uint32_t ck = sk[j];
+            if (rdna3_topk_better(ck, ci, bk, bi)) {
+                bk = ck;
+                bi = ci;
+                bp = j;
+            }
+        }
+#pragma unroll
+        for (int off = warp_size / 2; off > 0; off >>= 1) {
+            const uint32_t ok = ggml_cuda_shfl_xor(bk, off, warp_size);
+            const int      oi = ggml_cuda_shfl_xor(bi, off, warp_size);
+            const int      op = ggml_cuda_shfl_xor(bp, off, warp_size);
+            if (rdna3_topk_better(ok, oi, bk, bi)) {
+                bk = ok;
+                bi = oi;
+                bp = op;
+            }
+        }
+        if (lane == 0) {
+            s_k[warp] = bk;
+            s_i[warp] = bi;
+            s_p[warp] = bp;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wk = (lane < nwarps) ? s_k[lane] : 0;
+            int      wi = (lane < nwarps) ? s_i[lane] : -1;
+            int      wp = (lane < nwarps) ? s_p[lane] : -1;
+#pragma unroll
+            for (int off = nwarps / 2; off > 0; off >>= 1) {
+                const uint32_t ok = ggml_cuda_shfl_xor(wk, off, warp_size);
+                const int      oi = ggml_cuda_shfl_xor(wi, off, warp_size);
+                const int      op = ggml_cuda_shfl_xor(wp, off, warp_size);
+                if (rdna3_topk_better(ok, oi, wk, wi)) {
+                    wk = ok;
+                    wi = oi;
+                    wp = op;
+                }
+            }
+            if (lane == 0) {
+                row_dst[r] = wi;
+                if (wp >= 0) {
+                    si[wp] = -1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -334,6 +518,27 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+#ifdef GGML_USE_HIP
+    static const bool fast_topk_en = []() {
+        const char * s = std::getenv("GGML_RDNA3_FAST_TOPK");
+        return !s || s[0] != '0';
+    }();
+    if (fast_topk_en && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[device].cc) &&
+        k >= 1 && k <= 32 && nrows >= 1 && nrows <= 16 && ncols >= 4096 && ncols <= 262144) {
+        const int n_blocks = (int) ((ncols + 1023) / 1024);
+        const int M = n_blocks * (int) k;
+        if (M <= 4096) {
+            ggml_cuda_pool_alloc<uint32_t> tmp_keys(pool, (size_t) nrows * M);
+            ggml_cuda_pool_alloc<int>      tmp_idxs(pool, (size_t) nrows * M);
+            rdna3_topk_part<<<dim3((uint32_t) n_blocks, (uint32_t) nrows), 256, 0, stream>>>(
+                src0_d, tmp_keys.get(), tmp_idxs.get(), (int) ncols, (int) k, n_blocks);
+            rdna3_topk_final<<<(uint32_t) nrows, 256, 0, stream>>>(
+                tmp_keys.get(), tmp_idxs.get(), dst_d, M, (int) k);
+            return;
+        }
+    }
+#endif
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available

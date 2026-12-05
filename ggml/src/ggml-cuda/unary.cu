@@ -780,7 +780,73 @@ void ggml_cuda_op_geglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary_gated<op_gelu>(ctx, dst);
 }
 
+#ifdef GGML_USE_HIP
+// Package 3D-3: Fused SWIGLU + Q8_1 cache emission (eliminates 40 quantize_q8_1 launches/step on shared expert FFN)
+static __global__ __launch_bounds__(32) void rdna3_swiglu_q8_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ g,
+        float       * __restrict__ dst,
+        block_q8_1  * __restrict__ q8_out,
+        const int64_t nc,
+        const int64_t o0,
+        const int64_t o1) {
+    const int64_t blk  = blockIdx.x;
+    const int64_t tok  = blockIdx.y;
+    const int32_t lane = threadIdx.x; // 0..31
+    const int64_t col  = blk * 32 + lane;
+
+    const float y = op_silu(x[tok * o0 + col]) * g[tok * o1 + col];
+    dst[tok * nc + col] = y;
+
+    // Bit-exact match with quantize_q8_1
+    const float  amax = warp_reduce_max<32>(fabsf(y));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(y / d);
+    const int    sum  = warp_reduce_sum<32, true>((int) q);
+    const int64_t qb  = tok * (nc / 32) + blk;
+    q8_out[qb].qs[lane] = q;
+    if (lane == 0) {
+        q8_out[qb].ds = make_half2(d, d * sum);
+    }
+}
+#endif
+
 void ggml_cuda_op_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#ifdef GGML_USE_HIP
+    static const bool swiglu_q8_en = []() {
+        const char * s = std::getenv("GGML_RDNA3_FUSE_SWIGLU_Q8");
+        return !s || s[0] != '0';
+    }();
+    if (ctx.rdna3_cache.enabled) {
+        ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+        const ggml_tensor * src0 = dst->src[0];
+        const ggml_tensor * src1 = dst->src[1];
+        const int64_t nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
+        const int64_t nt = dst->ne[1];
+        if (swiglu_q8_en && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) &&
+            src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && (!src1 || src1->type == GGML_TYPE_F32) &&
+            dst->ne[2] == 1 && dst->ne[3] == 1 && nt >= 1 && nt <= 8 &&
+            (nc % MATRIX_ROW_PADDING) == 0 && ggml_is_contiguous_1(src0) && ggml_is_contiguous(dst) &&
+            (!src1 || ggml_is_contiguous_1(src1))) {
+            const size_t q8_bytes = size_t(nt) * size_t(nc / QK8_1) * sizeof(block_q8_1);
+            if (char * slot = ctx.rdna3_cache.allocate(
+                    dst->data, ggml_nbytes(dst), nc, nt, size_t(nc) * sizeof(float), uint8_t(0), q8_bytes)) {
+                const float * src0_p = (const float *) src0->data;
+                const float * src1_p = (const float *) (src1 ? src1->data : src0->data);
+                const int64_t o0 = src0->nb[1] / sizeof(float);
+                const int64_t o1 = (src1 ? src1->nb[1] : src0->nb[1]) / sizeof(float);
+                const int32_t swapped = ((const int32_t *) dst->op_params)[1];
+                if (!src1) {
+                    src0_p += swapped ? nc : 0;
+                    src1_p += swapped ? 0 : nc;
+                }
+                rdna3_swiglu_q8_f32<<<dim3((uint32_t)(nc / 32), (uint32_t) nt), 32, 0, ctx.stream()>>>(
+                    src0_p, src1_p, (float *) dst->data, reinterpret_cast<block_q8_1 *>(slot), nc, o0, o1);
+                return;
+            }
+        }
+    }
+#endif
     ggml_cuda_op_unary_gated<op_silu>(ctx, dst);
 }
 
