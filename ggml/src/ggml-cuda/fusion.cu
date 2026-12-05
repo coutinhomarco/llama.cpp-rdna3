@@ -2184,6 +2184,23 @@ static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx,
     return 17;
 }
 
+#ifdef GGML_USE_HIP
+static void rdna3_fusion_hit(const char * tag) {
+    static const bool en = []() {
+        const char * s = std::getenv("GGML_RDNA3_FUSION_STATS");
+        return s && s[0] != '0';
+    }();
+    if (!en) {
+        return;
+    }
+    static std::unordered_map<std::string, int> counts;
+    int c = ++counts[tag];
+    if (c == 1 || c == 10 || c == 30 || c == 80 || c == 81 || (c % 200) == 0) {
+        fprintf(stderr, "[RDNA3_FUSE] %s hits=%d\n", tag, c);
+    }
+}
+#endif
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2862,6 +2879,64 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+#ifdef GGML_USE_HIP
+    // Package 3A: Fuse HC SCALE -> [VIEW] -> UNARY(SILU) + Q8_1 cache (Qwen4 build_hc_mix, 81x/step)
+    if (node->op == GGML_OP_SCALE) {
+        static const bool fuse_hc_scale_silu = []() {
+            const char * env = std::getenv("GGML_RDNA3_FUSE_HC_SCALE_SILU");
+            return !env || env[0] != '0';
+        }();
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (fuse_hc_scale_silu && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+            float scale_val = 1.0f, bias_val = 0.0f;
+            memcpy(&scale_val, (const float *) node->op_params + 0, sizeof(float));
+            memcpy(&bias_val,  (const float *) node->op_params + 1, sizeof(float));
+            const ggml_tensor * src = node->src[0];
+            if (bias_val == 0.0f && src && src->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                    src->nb[0] == sizeof(float) && ggml_is_contiguous(node) &&
+                    node->ne[1] >= 1 && node->ne[1] <= 8 && node->ne[2] == 1 && node->ne[3] == 1) {
+                // Case 1: SCALE [256+tail, nt] -> VIEW [256, nt] (off=0) -> UNARY(SILU) [256, nt]
+                if (i + 2 < cgraph->n_nodes &&
+                        cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
+                        cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
+                    ggml_tensor * view_n = cgraph->nodes[i + 1];
+                    ggml_tensor * silu_n = cgraph->nodes[i + 2];
+                    int out_nodes[2] = { i, i + 2 };
+                    if (view_n->src[0] == node && view_n->view_offs == 0 &&
+                            view_n->ne[0] == 256 && view_n->ne[1] == node->ne[1] &&
+                            node->ne[0] >= 256 && node->ne[0] <= 512 &&
+                            silu_n->src[0] == view_n && silu_n->type == GGML_TYPE_F32 &&
+                            ggml_is_contiguous(silu_n) &&
+                            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { i, i + 2 }) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 2) &&
+                            !ggml_cuda_tensors_overlap(silu_n, src) && !ggml_cuda_tensors_overlap(silu_n, node)) {
+                        ggml_cuda_op_scale_silu_q8_256(*cuda_ctx, src, node, silu_n, scale_val);
+                        rdna3_fusion_hit("3A_hc_scale_view_silu");
+                        return 2;
+                    }
+                }
+                // Case 2: SCALE [256, nt] -> UNARY(SILU) [256, nt] (hc_head)
+                if (i + 1 < cgraph->n_nodes &&
+                        cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU) {
+                    ggml_tensor * silu_n = cgraph->nodes[i + 1];
+                    int out_nodes[1] = { i + 1 };
+                    if (node->ne[0] == 256 && silu_n->src[0] == node &&
+                            silu_n->type == GGML_TYPE_F32 && ggml_is_contiguous(silu_n) &&
+                            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { i + 1 }) &&
+                            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1) &&
+                            !ggml_cuda_tensors_overlap(silu_n, src)) {
+                        ggml_cuda_op_scale_silu_q8_256(*cuda_ctx, src, nullptr, silu_n, scale_val);
+                        rdna3_fusion_hit("3A_hc_scale_silu");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     return 0;
 }
 
@@ -2901,6 +2976,20 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+#ifdef GGML_USE_HIP
+        // Package 3A: keep SCALE's src alive until SILU finishes so SCALE + [VIEW] + SILU never aliases src
+        if (cgraph->nodes[i]->op == GGML_OP_SCALE && cgraph->nodes[i]->src[0]) {
+            if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU &&
+                cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] && cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1]) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 2]);
+            } else if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU &&
+                cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 1]);
+            }
+        }
+#endif
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

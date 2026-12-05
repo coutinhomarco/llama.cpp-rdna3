@@ -31,6 +31,10 @@ void ggml_cuda_op_gelu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+#ifdef GGML_USE_HIP
+void ggml_cuda_op_scale_silu_q8_256(ggml_backend_cuda_context & ctx, const ggml_tensor * src, ggml_tensor * scale_dst, ggml_tensor * silu_dst, float scale);
+#endif
+
 void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_gelu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

@@ -276,6 +276,80 @@ static __global__ __launch_bounds__(256) void rdna3_silu_q8_256(
     }
 }
 
+static __global__ __launch_bounds__(256) void rdna3_scale_silu_q8_256(
+        const float * src,
+        float * scale_dst,
+        float * silu_dst,
+        block_q8_1 * __restrict__ q8_out,
+        const int64_t s01,
+        const int64_t sd1,
+        const int n_tail,
+        const float scale) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int tok  = blockIdx.x;
+
+    const float val = src[int64_t(tok) * s01 + tid] * scale;
+    const float y   = val / (1.0f + expf(-val));
+    silu_dst[int64_t(tok) * 256 + tid] = y;
+
+    if (scale_dst != nullptr) {
+        scale_dst[int64_t(tok) * sd1 + tid] = val;
+        if (tid < n_tail) {
+            scale_dst[int64_t(tok) * sd1 + 256 + tid] = src[int64_t(tok) * s01 + 256 + tid] * scale;
+        }
+    }
+
+    if (q8_out != nullptr) {
+        float amax = fabsf(y);
+        float qsum = y;
+        amax = warp_reduce_max<32>(amax);
+        qsum = warp_reduce_sum<32>(qsum);
+        const float d   = amax / 127.0f;
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+
+        const int blk = tok * 16 + (tid >> 5);
+        q8_out[blk].qs[lane] = (int8_t) lrintf(y * inv);
+        if (lane == 0) {
+            q8_out[blk].ds = make_half2(__float2half(d), __float2half(qsum));
+        }
+
+        const int pad_blk = tok * 16 + 8 + (tid >> 5);
+        q8_out[pad_blk].qs[lane] = 0;
+        if (lane == 0) {
+            q8_out[pad_blk].ds = make_half2(__float2half(0.0f), __float2half(0.0f));
+        }
+    }
+}
+
+void ggml_cuda_op_scale_silu_q8_256(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        ggml_tensor * scale_dst,
+        ggml_tensor * silu_dst,
+        float scale) {
+    block_q8_1 * q8_ptr = nullptr;
+    if (ctx.rdna3_cache.enabled) {
+        if (scale_dst != nullptr) {
+            ctx.rdna3_cache.invalidate_range(scale_dst->data, ggml_nbytes(scale_dst));
+        }
+        ctx.rdna3_cache.invalidate_range(silu_dst->data, ggml_nbytes(silu_dst));
+        const size_t q8_bytes = size_t(silu_dst->ne[1]) * 16 * sizeof(block_q8_1);
+        if (char * slot = ctx.rdna3_cache.allocate(
+                silu_dst->data, ggml_nbytes(silu_dst), 256, silu_dst->ne[1], silu_dst->nb[1], uint8_t(0), q8_bytes)) {
+            q8_ptr = reinterpret_cast<block_q8_1 *>(slot);
+        }
+    }
+    const int64_t s01 = src->nb[1] / sizeof(float);
+    const int64_t sd1 = scale_dst ? (scale_dst->nb[1] / sizeof(float)) : 0;
+    const int n_tail  = scale_dst ? int(scale_dst->ne[0] - 256) : 0;
+    rdna3_scale_silu_q8_256<<<dim3(int(silu_dst->ne[1])), 256, 0, ctx.stream()>>>(
+        static_cast<const float *>(src->data),
+        scale_dst ? static_cast<float *>(scale_dst->data) : nullptr,
+        static_cast<float *>(silu_dst->data),
+        q8_ptr, s01, sd1, n_tail, scale);
+}
+
 static __global__ __launch_bounds__(512) void rdna3_silu_mul_q8_512(
         const float * __restrict__ u,
         const float * __restrict__ o,
