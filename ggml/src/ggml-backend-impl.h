@@ -172,6 +172,10 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) coalesce multiple small host->device async tensor copies into a persistent pinned staging slab + device scatter
+        // returns true if all copies were safely staged out of caller host memory (no stream sync needed)
+        bool                      (*set_tensors_staged_async)(ggml_backend_t backend, struct ggml_tensor * const * tensors, const void * const * data, const size_t * sizes, size_t n_tensors);
     };
 
     struct ggml_backend {

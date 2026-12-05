@@ -3164,9 +3164,204 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
     return cuda_ctx->name.c_str();
 }
 
+namespace {
+struct rdna3_d2d_copy_desc {
+    uint8_t * dst;
+    uint32_t  src_off;
+    uint32_t  n_bytes;
+};
+
+static __global__ void rdna3_batched_d2d_copy(const uint8_t * __restrict__ slab, const uint32_t n_descs) {
+    const uint32_t idx = blockIdx.x;
+    if (idx >= n_descs) {
+        return;
+    }
+    const rdna3_d2d_copy_desc d = reinterpret_cast<const rdna3_d2d_copy_desc *>(slab)[idx];
+    const uint8_t * __restrict__ src = slab + d.src_off;
+    uint8_t       * __restrict__ dst = d.dst;
+    const uint32_t n = d.n_bytes;
+
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0u) {
+        const uint32_t n16 = n >> 4;
+        const uint4 * __restrict__ s4 = reinterpret_cast<const uint4 *>(src);
+        uint4       * __restrict__ d4 = reinterpret_cast<uint4 *>(dst);
+        for (uint32_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            d4[i] = s4[i];
+        }
+        const uint32_t tail_off = n16 << 4;
+        for (uint32_t i = tail_off + threadIdx.x; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else if ((((uintptr_t) dst | (uintptr_t) src) & 3u) == 0u) {
+        const uint32_t n4 = n >> 2;
+        const uint32_t * __restrict__ s1 = reinterpret_cast<const uint32_t *>(src);
+        uint32_t       * __restrict__ d1 = reinterpret_cast<uint32_t *>(dst);
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            d1[i] = s1[i];
+        }
+        const uint32_t tail_off = n4 << 2;
+        for (uint32_t i = tail_off + threadIdx.x; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+struct rdna3_h2d_staging_slot {
+    uint8_t   * h_buf = nullptr;
+    uint8_t   * d_buf = nullptr;
+    cudaEvent_t ev    = nullptr;
+    bool        used  = false;
+};
+
+struct rdna3_h2d_staging_ring {
+    static constexpr int    N_SLOTS    = 4;
+    static constexpr size_t SLOT_BYTES = 512 * 1024;
+    int device = -1;
+    int cur    = 0;
+    rdna3_h2d_staging_slot slots[N_SLOTS];
+
+    explicit rdna3_h2d_staging_ring(int dev) : device(dev) {
+        ggml_cuda_set_device(dev);
+        for (int i = 0; i < N_SLOTS; ++i) {
+#ifdef GGML_USE_HIP
+            CUDA_CHECK(hipHostMalloc((void **) &slots[i].h_buf, SLOT_BYTES, hipHostMallocDefault));
+#else
+            CUDA_CHECK(cudaMallocHost((void **) &slots[i].h_buf, SLOT_BYTES));
+#endif
+            CUDA_CHECK(cudaMalloc((void **) &slots[i].d_buf, SLOT_BYTES));
+            CUDA_CHECK(cudaEventCreateWithFlags(&slots[i].ev, cudaEventDisableTiming));
+        }
+    }
+
+    ~rdna3_h2d_staging_ring() {
+        ggml_cuda_set_device(device);
+        for (int i = 0; i < N_SLOTS; ++i) {
+            if (slots[i].ev) {
+                (void) cudaEventSynchronize(slots[i].ev);
+                (void) cudaEventDestroy(slots[i].ev);
+            }
+            if (slots[i].d_buf) {
+                (void) cudaFree(slots[i].d_buf);
+            }
+            if (slots[i].h_buf) {
+#ifdef GGML_USE_HIP
+                (void) hipHostFree(slots[i].h_buf);
+#else
+                (void) cudaFreeHost(slots[i].h_buf);
+#endif
+            }
+        }
+    }
+};
+
+static std::mutex & rdna3_staging_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+static std::unordered_map<ggml_backend_cuda_context *, std::unique_ptr<rdna3_h2d_staging_ring>> & rdna3_staging_map() {
+    static std::unordered_map<ggml_backend_cuda_context *, std::unique_ptr<rdna3_h2d_staging_ring>> map;
+    return map;
+}
+
+static rdna3_h2d_staging_ring & rdna3_get_staging_ring(ggml_backend_cuda_context * cuda_ctx) {
+    std::lock_guard<std::mutex> lk(rdna3_staging_mutex());
+    auto & ptr = rdna3_staging_map()[cuda_ctx];
+    if (!ptr) {
+        ptr = std::make_unique<rdna3_h2d_staging_ring>(cuda_ctx->device);
+    }
+    return *ptr;
+}
+
+static void rdna3_free_staging_ring(ggml_backend_cuda_context * cuda_ctx) {
+    std::lock_guard<std::mutex> lk(rdna3_staging_mutex());
+    rdna3_staging_map().erase(cuda_ctx);
+}
+} // namespace
+
+static bool ggml_backend_cuda_set_tensors_staged_async(
+        ggml_backend_t backend,
+        struct ggml_tensor * const * tensors,
+        const void * const * data,
+        const size_t * sizes,
+        size_t n_tensors) {
+    static const bool enabled = []() {
+        const char * s = getenv("GGML_RDNA3_STAGED_H2D");
+        return !s || strcmp(s, "0") != 0;
+    }();
+    if (!enabled || n_tensors == 0) {
+        return false;
+    }
+
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const ggml_backend_buffer_type_t dev_buft = ggml_backend_cuda_buffer_type(cuda_ctx->device);
+
+    const size_t header_bytes = (n_tensors * sizeof(rdna3_d2d_copy_desc) + 15u) & ~size_t(15u);
+    size_t total_bytes = header_bytes;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        ggml_backend_buffer_t buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+        if (buf == nullptr || buf->buft != dev_buft) {
+            return false;
+        }
+        total_bytes += (sizes[i] + 15u) & ~size_t(15u);
+        if (total_bytes > rdna3_h2d_staging_ring::SLOT_BYTES) {
+            return false;
+        }
+    }
+
+    ggml_cuda_set_device(cuda_ctx->device);
+    auto & ring = rdna3_get_staging_ring(cuda_ctx);
+    auto & slot = ring.slots[ring.cur];
+    if (slot.used) {
+#ifdef GGML_USE_HIP
+        if (hipEventQuery(slot.ev) == hipErrorNotReady) {
+            CUDA_CHECK(hipEventSynchronize(slot.ev));
+        }
+#else
+        if (cudaEventQuery(slot.ev) == cudaErrorNotReady) {
+            CUDA_CHECK(cudaEventSynchronize(slot.ev));
+        }
+#endif
+    }
+
+    auto * descs = reinterpret_cast<rdna3_d2d_copy_desc *>(slot.h_buf);
+    size_t off = header_bytes;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        descs[i].dst     = reinterpret_cast<uint8_t *>(tensors[i]->data);
+        descs[i].src_off = (uint32_t) off;
+        descs[i].n_bytes = (uint32_t) sizes[i];
+        memcpy(slot.h_buf + off, data[i], sizes[i]);
+        off += (sizes[i] + 15u) & ~size_t(15u);
+    }
+
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        extern std::atomic<uint32_t> g_spec_cnt_set_a;
+        g_spec_cnt_set_a.fetch_add(1, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            ggml_spec_trace_logf("COPY op=SET_STAGED ctx=%p n=%zu bytes=%zu\n",
+                (void *) cuda_ctx, n_tensors, total_bytes);
+        }
+    }
+#endif
+
+    cudaStream_t stream = cuda_ctx->stream();
+    CUDA_CHECK(cudaMemcpyAsync(slot.d_buf, slot.h_buf, total_bytes, cudaMemcpyHostToDevice, stream));
+    rdna3_batched_d2d_copy<<<(uint32_t) n_tensors, 64, 0, stream>>>(slot.d_buf, (uint32_t) n_tensors);
+    CUDA_CHECK(cudaEventRecord(slot.ev, stream));
+    slot.used = true;
+    ring.cur = (ring.cur + 1) % rdna3_h2d_staging_ring::N_SLOTS;
+    return true;
+}
+
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    rdna3_free_staging_ring(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -4341,6 +4536,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
+    /* .set_tensors_staged_async = */ ggml_backend_cuda_set_tensors_staged_async,
 };
 
 static ggml_guid_t ggml_backend_cuda_guid() {

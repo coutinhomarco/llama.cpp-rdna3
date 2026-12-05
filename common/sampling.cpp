@@ -624,6 +624,14 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    // On-GPU greedy argmax fast-path (only active when caller verified pure greedy with no grammar/penalties/probs)
+    {
+        const llama_token fast_id = llama_get_greedy_argmax_ith(ctx, idx);
+        if (fast_id != LLAMA_TOKEN_NULL) {
+            return fast_id;
+        }
+    }
+
     gsmpl->set_logits(ctx, idx);
 
     // Check if a backend sampler has already sampled a token in which case we

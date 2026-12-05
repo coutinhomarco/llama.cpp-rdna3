@@ -1475,6 +1475,10 @@ extern "C" {
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
 
+    // On-GPU greedy argmax fast-path: skips full-vocab logits D2H when only greedy argmax token IDs are needed.
+    LLAMA_API void        llama_set_greedy_argmax    (struct llama_context * ctx, bool enable);
+    LLAMA_API llama_token llama_get_greedy_argmax_ith(struct llama_context * ctx, int32_t i);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);

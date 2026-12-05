@@ -4683,6 +4683,57 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Enable on-GPU greedy argmax fast-path when all active slots in this batch use pure greedy sampling.
+        {
+            bool use_fast_greedy = has_output && ctx_tgt != nullptr;
+            if (use_fast_greedy && spec && !common_speculative_get_synth_probs(spec.get()).empty()) {
+                use_fast_greedy = false;
+            }
+            if (use_fast_greedy) {
+                bool any_slot = false;
+                for (const auto & slot : slots) {
+                    if (!slot.is_processing()) {
+                        continue;
+                    }
+                    any_slot = true;
+                    if (!slot.task) {
+                        use_fast_greedy = false;
+                        break;
+                    }
+                    const auto & t  = *slot.task;
+                    const auto & sp = t.params.sampling;
+                    const bool slot_pure_greedy =
+                        t.type == SERVER_TASK_TYPE_COMPLETION &&
+                        t.need_sampling() &&
+                        !slot.use_spec_rejection() &&
+                        !slot.spec_is_replay &&
+                        sp.temp <= 0.0f &&
+                        sp.n_probs == 0 &&
+                        !sp.backend_sampling &&
+                        !sp.ignore_eos &&
+                        sp.grammar.empty() &&
+                        sp.grammar_triggers.empty() &&
+                        sp.logit_bias.empty() &&
+                        sp.penalty_repeat == 1.0f &&
+                        sp.penalty_freq == 0.0f &&
+                        sp.penalty_present == 0.0f &&
+                        sp.dry_multiplier == 0.0f &&
+                        sp.mirostat == 0 &&
+                        sp.adaptive_target < 0.0f &&
+                        sp.reasoning_budget_tokens < 0 &&
+                        !sp.reasoning_control;
+                    if (!slot_pure_greedy) {
+                        use_fast_greedy = false;
+                        break;
+                    }
+                }
+                if (!any_slot) {
+                    use_fast_greedy = false;
+                }
+            }
+            llama_set_greedy_argmax(ctx_tgt, use_fast_greedy);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;

@@ -291,14 +291,20 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    void        set_greedy_argmax    (bool enable);
+    llama_token get_greedy_argmax_ith(int32_t i);
+
 private:
     llm_graph_result * get_gf_res_prev();
+
+    ggml_status graph_compute_with_sched(ggml_backend_sched_t s, ggml_cgraph * gf, bool batched);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_override = nullptr) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -466,6 +472,17 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Dedicated second (sched, gf_res) slot for embd_row batches (DFlash2 Draft KV-update)
+    // so Draft KV-update and Draft Forward never evict each other's cgraph/allocation.
+    ggml_backend_sched_ptr sched_embd_row;
+    llm_graph_result_ptr   gf_res_embd_row;
+    bool                   gf_res_embd_row_active = false;
+
+    // On-GPU greedy argmax fast-path
+    bool                     greedy_argmax_only  = false;
+    bool                     logits_argmax_valid = false;
+    std::vector<llama_token> logits_argmax;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

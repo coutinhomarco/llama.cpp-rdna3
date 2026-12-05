@@ -1622,6 +1622,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logits_argmax = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1668,7 +1669,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
-    if (t_logits != nullptr) {
+    if (t_logits_argmax != nullptr) {
+        ggml_set_output(t_logits_argmax);
+    } else if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }
     if (t_embd != nullptr) {
@@ -1804,6 +1807,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    greedy_argmax_only(params.greedy_argmax_only),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -4757,6 +4761,14 @@ void llm_graph_context::build_h_nextn_dev() const {
 }
 
 void llm_graph_context::build_sampling() const {
+    if (samplers.empty() && greedy_argmax_only && res->t_logits != nullptr) {
+        ggml_tensor * argmax = ggml_argmax(ctx0, res->t_logits);
+        ggml_set_name(argmax, "result_logits_argmax");
+        ggml_build_forward_expand(gf, argmax);
+        res->t_logits_argmax = argmax;
+        return;
+    }
+
     if (samplers.empty() || !res->t_logits) {
         return;
     }

@@ -917,6 +917,8 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
+    bool greedy_argmax_only = false;
+
     llm_graph_cb cb;
 
     llm_graph_result * res;
@@ -986,6 +988,7 @@ struct llm_graph_params {
         }
 
         return
+            greedy_argmax_only              == other.greedy_argmax_only              &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -1058,6 +1061,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_logits_argmax = nullptr; // [n_outputs] I32 on-GPU greedy argmax
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1178,6 +1182,8 @@ struct llm_graph_context {
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    const bool greedy_argmax_only;
 
     const llm_graph_cb & cb_func;
 

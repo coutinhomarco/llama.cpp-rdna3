@@ -2304,10 +2304,68 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id];
-            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+        if (split_backend->iface.set_tensors_staged_async != NULL &&
+                sched->fast_async_host_input[split_backend_id] &&
+                sched->events[split_backend_id][sched->cur_copy] == NULL) {
+            struct ggml_tensor * staged_dst[GGML_SCHED_MAX_SPLIT_INPUTS];
+            const void         * staged_src[GGML_SCHED_MAX_SPLIT_INPUTS];
+            size_t               staged_sz [GGML_SCHED_MAX_SPLIT_INPUTS];
+            int                  staged_idx[GGML_SCHED_MAX_SPLIT_INPUTS];
+            size_t               n_staged = 0;
+
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    continue;
+                }
+                // check if prefetched by previous split
+                bool is_prefetched = false;
+                if (split == &sched->splits[sched->prefetch_split]) {
+                    for (int p = 0; p < sched->n_prefetched; p++) {
+                        if (sched->prefetched[p] == input) {
+                            is_prefetched = true;
+                            break;
+                        }
+                    }
+                }
+                ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+                ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+                const size_t nb = ggml_nbytes(input);
+                if (!is_prefetched &&
+                        ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                        ggml_backend_buffer_is_host(input_buf) && nb > 0 &&
+                        n_staged < GGML_SCHED_MAX_SPLIT_INPUTS) {
+                    staged_dst[n_staged] = tensor_copy(input, split_backend_id, sched->cur_copy);
+                    staged_src[n_staged] = input->data;
+                    staged_sz [n_staged] = nb;
+                    staged_idx[n_staged] = input_id;
+                    n_staged++;
+                }
+            }
+
+            bool all_staged_ok = false;
+            if (n_staged > 0) {
+                all_staged_ok = split_backend->iface.set_tensors_staged_async(
+                        split_backend, staged_dst, staged_src, staged_sz, n_staged);
+            }
+
+            size_t s_cur = 0;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                if (all_staged_ok && s_cur < n_staged && staged_idx[s_cur] == input_id) {
+                    s_cur++;
+                    continue;
+                }
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                }
+            }
+        } else {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                }
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
