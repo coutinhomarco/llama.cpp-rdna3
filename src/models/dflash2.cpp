@@ -148,6 +148,15 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_scored_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, sel_embd);
 
+    static const bool fuse_tail = []() {
+        const char * s = std::getenv("GGML_RDNA3_FUSE_DRAFT_TAIL");
+        return s && s[0] != '0';
+    }();
+    if (fuse_tail) {
+        ggml_build_forward_expand(g.gf, candidates);
+        ggml_build_forward_expand(g.gf, gate);
+    }
+
     // Everything below indexes [.., scored_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
     ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, scored_per_block, n_blocks);

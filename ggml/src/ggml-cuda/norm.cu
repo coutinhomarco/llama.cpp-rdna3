@@ -905,6 +905,74 @@ static __global__ __launch_bounds__(512) void rdna3_hc_rms_norm_mul_q8_2048(
         q8_out[blk_idx].ds = make_half2(__float2half(d), __float2half(qsum));
     }
 }
+
+// Phase 4A: Bit-exact RMSNorm(2048) * w + Q8_1 cache emission for 2D [2048, nt] (draft model)
+static __global__ __launch_bounds__(512) void rdna3_rms_norm_mul_q8_2048_exact(
+        const float4 * __restrict__ x,
+        const float4 * __restrict__ w,
+        float4 * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_out,
+        const float eps) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int tok  = blockIdx.x;
+
+    const int64_t row_off = int64_t(tok) * 512;
+    const float4 vx = x[row_off + tid];
+    const float4 vw = w[tid];
+
+    float sq = vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+    sq = warp_reduce_sum<32>(sq);
+
+    __shared__ float smem[16];
+    __shared__ float s_scale;
+    if (lane == 0) {
+        smem[wave] = sq;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        float sum = (lane < 16) ? smem[lane] : 0.0f;
+        sum = warp_reduce_sum<32>(sum);
+        if (lane == 0) {
+            s_scale = rsqrtf(sum / 2048.0f + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = s_scale;
+    const float4 vy = make_float4(vx.x * inv_rms * vw.x, vx.y * inv_rms * vw.y,
+                                  vx.z * inv_rms * vw.z, vx.w * inv_rms * vw.w);
+    dst[row_off + tid] = vy;
+
+    // Bit-exact match with quantize_q8_1: 8 consecutive threads hold 32 consecutive floats = 1 block_q8_1
+    float amax = fmaxf(fmaxf(fabsf(vy.x), fabsf(vy.y)), fmaxf(fabsf(vy.z), fabsf(vy.w)));
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffULL, amax, mask, 32));
+    }
+    const float d = amax / 127.0f;
+    const int8_t q0 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.x / d);
+    const int8_t q1 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.y / d);
+    const int8_t q2 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.z / d);
+    const int8_t q3 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.w / d);
+    int qsum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffffULL, qsum, mask, 32);
+    }
+
+    const int sub_lane    = tid & 7;
+    const int64_t blk_idx = int64_t(tok) * 64 + (tid >> 3);
+    q8_out[blk_idx].qs[sub_lane * 4 + 0] = q0;
+    q8_out[blk_idx].qs[sub_lane * 4 + 1] = q1;
+    q8_out[blk_idx].qs[sub_lane * 4 + 2] = q2;
+    q8_out[blk_idx].qs[sub_lane * 4 + 3] = q3;
+    if (sub_lane == 0) {
+        q8_out[blk_idx].ds = make_half2(d, d * qsum);
+    }
+}
 #endif
 
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
@@ -956,6 +1024,32 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 #ifdef GGML_USE_HIP
     if (ctx.rdna3_cache.enabled) {
         ctx.rdna3_cache.invalidate_range(mul_tensor->data, ggml_nbytes(mul_tensor));
+        static const bool draft_q8_en = []() {
+            const char * s = std::getenv("GGML_RDNA3_FUSE_DRAFT_Q8");
+            return s && s[0] != '0';
+        }();
+        if (draft_q8_en && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_RDNA3 &&
+                rms_norm_src->type == GGML_TYPE_F32 && mul_tensor->type == GGML_TYPE_F32 &&
+                ne00 == 2048 && ne01 >= 1 && ne01 <= 8 && ne02 == 1 && ne03 == 1 &&
+                ggml_is_contiguous(rms_norm_src) && ggml_is_contiguous(mul_src) && ggml_is_contiguous(mul_tensor) &&
+                mul_ncols == 2048 && mul_nrows == 1 &&
+                mul_nchannels == 1 && mul_nsamples == 1 &&
+                (reinterpret_cast<uintptr_t>(rms_norm_src->data) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(mul_src->data) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(mul_tensor->data) & 15) == 0) {
+            const size_t q8_bytes = size_t(ne01) * 64 * sizeof(block_q8_1);
+            if (char * slot = ctx.rdna3_cache.allocate(
+                    mul_tensor->data, ggml_nbytes(mul_tensor), 2048, ne01,
+                    size_t(2048) * sizeof(float), uint8_t(0), q8_bytes)) {
+                rdna3_rms_norm_mul_q8_2048_exact<<<dim3(int(ne01)), 512, 0, stream>>>(
+                    static_cast<const float4 *>(rms_norm_src->data),
+                    static_cast<const float4 *>(mul_src->data),
+                    static_cast<float4 *>(mul_tensor->data),
+                    reinterpret_cast<block_q8_1 *>(slot),
+                    eps);
+                return;
+            }
+        }
         if (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_RDNA3 &&
                 rms_norm_src->type == GGML_TYPE_F32 && mul_tensor->type == GGML_TYPE_F32 &&
                 ne00 == 2048 && ne01 == 4 && ne02 >= 1 && ne02 <= 8 && ne03 == 1 &&

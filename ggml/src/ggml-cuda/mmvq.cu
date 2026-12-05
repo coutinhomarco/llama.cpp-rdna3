@@ -1853,7 +1853,18 @@ void ggml_cuda_mul_mat_vec_q(
         if (char * hit = ctx.rdna3_cache.lookup(src1->data, ne10, ne11, src1->nb[1], uint8_t(0))) {
             src1_q8_1_ptr = hit;
             need_quantize = false;
-        } else {
+        } else if (src1->view_src != nullptr && src1->view_offs > 0 &&
+                   src1->nb[1] == size_t(ne10) * sizeof(float) && (src1->view_offs % src1->nb[1]) == 0 &&
+                   src1->view_src->ne[0] == ne10 && src1->view_src->nb[1] == src1->nb[1]) {
+            const int64_t row_off = (int64_t) (src1->view_offs / src1->nb[1]);
+            if (row_off + ne11 <= src1->view_src->ne[1]) {
+                if (char * hit = ctx.rdna3_cache.lookup(src1->view_src->data, ne10, src1->view_src->ne[1], src1->nb[1], uint8_t(0))) {
+                    src1_q8_1_ptr = hit + size_t(row_off) * size_t(ne10_padded / QK8_1) * sizeof(block_q8_1);
+                    need_quantize = false;
+                }
+            }
+        }
+        if (need_quantize) {
             const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src1->data);
             const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dst->data);
             const size_t s_nb = ggml_nbytes(src1);

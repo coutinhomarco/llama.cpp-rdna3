@@ -562,12 +562,14 @@ void ggml_cuda_op_shgate_sigmoid_mul_add_f32(
 }
 
 #ifdef GGML_USE_HIP
+template <bool emit_q8 = false>
 __launch_bounds__(256, 4)
 static __global__ void rdna3_dflash2_conv_k2_f32(
         const float * __restrict__ hidden,
         const float * __restrict__ dynamic,
         const float * __restrict__ base,
         float * __restrict__ dst,
+        block_q8_1 * __restrict__ q8_out,
         const int H,
         const int n_tokens,
         const int block_size,
@@ -591,6 +593,21 @@ static __global__ void rdna3_dflash2_conv_k2_f32(
         acc += hidden[(size_t) (tok - 1) * H + h] * w1;
     }
     dst[(size_t) tok * H + h] = acc;
+
+    if constexpr (emit_q8) {
+        const int lane = threadIdx.x & 31;
+        const float  amax = warp_reduce_max<32>(fabsf(acc));
+        const float  d    = amax / 127.0f;
+        const int8_t q    = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(acc / d);
+        const int    qsum = warp_reduce_sum<32, true>((int) q);
+        const int64_t blk = (int64_t) tok * (H / QK8_1) + (h >> 5);
+        q8_out[blk].qs[lane] = q;
+        if (lane == 0) {
+            q8_out[blk].ds = make_half2(d, d * qsum);
+        }
+    } else {
+        GGML_UNUSED(q8_out);
+    }
 }
 #endif
 
@@ -609,11 +626,33 @@ void ggml_cuda_op_dflash2_conv_k2_f32(
     const int n_groups = (int) (H / group_size);
     ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
     const dim3 grid((H + 255) / 256, n_tokens);
-    rdna3_dflash2_conv_k2_f32<<<grid, 256, 0, ctx.stream()>>>(
+    static const bool draft_q8_en = []() {
+        const char * s = std::getenv("GGML_RDNA3_FUSE_DRAFT_Q8");
+        return s && s[0] != '0';
+    }();
+    if (draft_q8_en && side == 0 && ctx.rdna3_cache.enabled &&
+        n_tokens >= 1 && n_tokens <= 8 && (H % MATRIX_ROW_PADDING) == 0 &&
+        GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc)) {
+        const size_t q8_bytes = size_t(n_tokens) * size_t(H / QK8_1) * sizeof(block_q8_1);
+        if (char * slot = ctx.rdna3_cache.allocate(
+                dst->data, ggml_nbytes(dst), H, n_tokens,
+                size_t(H) * sizeof(float), uint8_t(0), q8_bytes)) {
+            rdna3_dflash2_conv_k2_f32<true><<<grid, 256, 0, ctx.stream()>>>(
+                static_cast<const float *>(hidden->data),
+                static_cast<const float *>(dynamic->data),
+                static_cast<const float *>(base->data),
+                static_cast<float *>(dst->data),
+                reinterpret_cast<block_q8_1 *>(slot),
+                H, n_tokens, (int) block_size, (int) group_size, n_groups, side);
+            return;
+        }
+    }
+    rdna3_dflash2_conv_k2_f32<false><<<grid, 256, 0, ctx.stream()>>>(
         static_cast<const float *>(hidden->data),
         static_cast<const float *>(dynamic->data),
         static_cast<const float *>(base->data),
         static_cast<float *>(dst->data),
+        nullptr,
         H, n_tokens, (int) block_size, (int) group_size, n_groups, side);
 #else
     GGML_UNUSED_VARS(ctx, hidden, dynamic, base, dst, block_size, group_size, side);
