@@ -885,17 +885,17 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 
 #ifdef USE_CUDA_GRAPH
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int64_t time_now) {
-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
-        next_graph_eviction_time = time_now + 10'000'000;
+    // Give all cached graphs 60s to be reused after an idle period, without updating each graph.
+    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 60'000'000) {
+        next_graph_eviction_time = time_now + 60'000'000;
     }
     last_graph_use_time = time_now;
 
-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
+    // Sweep every 15s during active use, evicting graphs unused for at least 60s.
     if (time_now >= next_graph_eviction_time) {
-        next_graph_eviction_time = time_now + 5'000'000;
+        next_graph_eviction_time = time_now + 15'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-            if (it->first != graph_key && time_now - it->second->last_used_time >= 10'000'000) {
+            if (it->first != graph_key && time_now - it->second->last_used_time >= 60'000'000) {
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -905,8 +905,8 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
 
     auto it = cuda_graphs.find(graph_key);
     if (it == cuda_graphs.end()) {
-        // Bound pool size to 16 graphs per context via LRU eviction.
-        if (cuda_graphs.size() >= 16) {
+        // Bound pool size to 32 graphs per context via LRU eviction.
+        if (cuda_graphs.size() >= 32) {
             auto oldest = cuda_graphs.begin();
             for (auto cand = cuda_graphs.begin(); cand != cuda_graphs.end(); ++cand) {
                 if (cand->second->last_used_time < oldest->second->last_used_time) {
@@ -3837,7 +3837,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
-    const int         chunk_size = ggml_cuda_graph_chunk_size();
+    const int         chunk_size = (cgraph->n_nodes <= 1024) ? 0 : ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
@@ -4154,6 +4154,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
+                    graph->prev_properties_changed = false;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
                     }
@@ -4164,12 +4165,25 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             } else {
                 // Post-warmup: normal CUDA graph operation
                 if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                    if (!graph->prev_properties_changed) {
+                        // Single boundary change (e.g. KV cache padding bucket growth): update graph in-place
+                        // instead of paying an eager fallback spike + a second re-capture step.
+                        graph->prev_properties_changed = true;
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph in-place update on single property change\n", __func__);
+                        }
+                    } else {
+                        // Consecutive property changes (unstable shape sequence): reset warmup until stable.
+                        graph->warmup_complete = false;
+                        graph->prev_properties_changed = false;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                        }
                     }
                 } else {
+                    graph->prev_properties_changed = false;
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instances.empty();
                 }
