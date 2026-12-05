@@ -52,6 +52,27 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
     }
 }
 
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_dim1_vec4(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+        const int64_t ne0_v4,
+        const int64_t ne01,
+        const size_t  nb01,
+        const size_t  nb11,
+        const size_t  nb1) {
+    const int64_t i1 = blockIdx.y;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i0 >= ne0_v4) {
+        return;
+    }
+    const uint4 * src_row = (i1 < ne01)
+        ? reinterpret_cast<const uint4 *>(src0 + i1 * nb01)
+        : reinterpret_cast<const uint4 *>(src1 + (i1 - ne01) * nb11);
+    uint4 * dst_row = reinterpret_cast<uint4 *>(dst + i1 * nb1);
+    dst_row[i0] = src_row[i0];
+}
+
 template <typename T>
 static void concat_cont_cuda(const T * x,
                              const T * y,
@@ -250,6 +271,19 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (dim == 1 && sizeof(T) == 4 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+               src0->nb[0] == 4 && src1->nb[0] == 4 && dst->nb[0] == 4 &&
+               (dst->ne[0] & 3) == 0 && dst->ne[0] >= 256 &&
+               (reinterpret_cast<uintptr_t>(src0->data) & 15) == 0 &&
+               (reinterpret_cast<uintptr_t>(src1->data) & 15) == 0 &&
+               (reinterpret_cast<uintptr_t>(dst->data)  & 15) == 0 &&
+               (src0->nb[1] & 15) == 0 && (src1->nb[1] & 15) == 0 && (dst->nb[1] & 15) == 0) {
+        const int64_t ne0_v4 = dst->ne[0] >> 2;
+        const int blocks_x = (int) ((ne0_v4 + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE);
+        const dim3 grid(blocks_x, (uint32_t) dst->ne[1], 1);
+        concat_dim1_vec4<<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            ne0_v4, src0->ne[1], src0->nb[1], src1->nb[1], dst->nb[1]);
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
