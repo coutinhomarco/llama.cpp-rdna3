@@ -207,6 +207,10 @@ set_target_properties(ggml-base PROPERTIES
     SOVERSION ${GGML_VERSION_MAJOR}
 )
 
+if (LLAMA_SPEC_TIMING_TRACE)
+    set_source_files_properties(ggml-backend.cpp PROPERTIES COMPILE_DEFINITIONS SPEC_TIMING_TRACE)
+endif()
+
 configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONLY)
 
 target_include_directories(ggml-base PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})

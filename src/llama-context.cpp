@@ -1,6 +1,9 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#ifdef SPEC_TIMING_TRACE
+#include "ggml-spec-trace.h"
+#endif
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -1829,11 +1832,18 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+#ifdef SPEC_TIMING_TRACE
+    const bool spec_tr = ggml_spec_trace_enabled();
+    const int64_t t_ub0 = spec_tr ? ggml_spec_trace_now_ns() : 0;
+#endif
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+#ifdef SPEC_TIMING_TRACE
+    const int64_t t_ub1 = spec_tr ? ggml_spec_trace_now_ns() : 0;
+#endif
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -1842,10 +1852,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+#ifdef SPEC_TIMING_TRACE
+    bool spec_reused = false;
+#endif
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+#ifdef SPEC_TIMING_TRACE
+        spec_reused = true;
+#endif
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1873,6 +1889,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf_res_prev_active = res;
     }
+#ifdef SPEC_TIMING_TRACE
+    const int64_t t_ub2 = spec_tr ? ggml_spec_trace_now_ns() : 0;
+#endif
 
     // set the input data for the input tensors
     {
@@ -1883,8 +1902,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+#ifdef SPEC_TIMING_TRACE
+    const int64_t t_ub3 = spec_tr ? ggml_spec_trace_now_ns() : 0;
+#endif
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+#ifdef SPEC_TIMING_TRACE
+    if (spec_tr) {
+        const int64_t t_ub4 = ggml_spec_trace_now_ns();
+        const char * role = (model.hparams.n_layer() <= 8) ? (ubatch.embd_row ? "DFT_KV" : "DFT_FWD") : "TGT";
+        ggml_spec_trace_logf(
+            "UBATCH role=%s nt=%u reused=%d t0=%lld apply_us=%.1f build_us=%.1f inp_us=%.1f comp_us=%.1f\n",
+            role, ubatch.n_tokens, spec_reused ? 1 : 0, (long long) t_ub0,
+            (t_ub1 - t_ub0) * 1e-3, (t_ub2 - t_ub1) * 1e-3,
+            (t_ub3 - t_ub2) * 1e-3, (t_ub4 - t_ub3) * 1e-3);
+    }
+#endif
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2457,7 +2490,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+#ifdef SPEC_TIMING_TRACE
+                const int64_t t_d2h0 = ggml_spec_trace_enabled() ? ggml_spec_trace_now_ns() : 0;
+#endif
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    const int64_t t_d2h1 = ggml_spec_trace_now_ns();
+                    ggml_spec_trace_logf("D2H_LOGITS bytes=%zu us=%.1f\n",
+                        (size_t)(n_outputs*n_vocab*sizeof(float)), (t_d2h1 - t_d2h0) * 1e-3);
+                }
+#endif
             }
         }
 
@@ -2542,7 +2585,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+#ifdef SPEC_TIMING_TRACE
+                const int64_t t_hn0 = ggml_spec_trace_enabled() ? ggml_spec_trace_now_ns() : 0;
+#endif
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    const int64_t t_hn1 = ggml_spec_trace_now_ns();
+                    ggml_spec_trace_logf("D2H_NEXTN bytes=%zu us=%.1f\n",
+                        (size_t)(n_rows*n_embd*sizeof(float)), (t_hn1 - t_hn0) * 1e-3);
+                }
+#endif
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }

@@ -3079,3 +3079,72 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
+
+#ifdef SPEC_TIMING_TRACE
+#include "ggml-spec-trace.h"
+#include <mutex>
+
+namespace {
+struct ggml_spec_trace_state {
+    bool enabled = false;
+    bool copy_audit = false;
+    FILE * f = nullptr;
+    std::mutex mtx;
+    char buf[1 << 18];
+
+    ggml_spec_trace_state() {
+        const char * p = getenv("SPEC_TIMING_FILE");
+        if (p && p[0] != '\0') {
+            f = fopen(p, "w");
+            if (f) {
+                setvbuf(f, buf, _IOFBF, sizeof(buf));
+                enabled = true;
+            }
+        }
+        const char * ca = getenv("SPEC_COPY_AUDIT");
+        copy_audit = enabled && ca && ca[0] != '\0' && ca[0] != '0';
+    }
+
+    ~ggml_spec_trace_state() {
+        if (f) {
+            fflush(f);
+            fclose(f);
+        }
+    }
+};
+
+static ggml_spec_trace_state & ggml_spec_trace_get_state() {
+    static ggml_spec_trace_state s;
+    return s;
+}
+} // namespace
+
+bool ggml_spec_trace_enabled(void) {
+    return ggml_spec_trace_get_state().enabled;
+}
+
+bool ggml_spec_trace_copy_audit(void) {
+    return ggml_spec_trace_get_state().copy_audit;
+}
+
+void ggml_spec_trace_logf(const char * fmt, ...) {
+    auto & s = ggml_spec_trace_get_state();
+    if (!s.enabled || !s.f) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(s.mtx);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(s.f, fmt, ap);
+    va_end(ap);
+}
+
+void ggml_spec_trace_flush(void) {
+    auto & s = ggml_spec_trace_get_state();
+    if (!s.enabled || !s.f) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(s.mtx);
+    fflush(s.f);
+}
+#endif // SPEC_TIMING_TRACE

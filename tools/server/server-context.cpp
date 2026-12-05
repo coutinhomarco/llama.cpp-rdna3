@@ -17,6 +17,9 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#ifdef SPEC_TIMING_TRACE
+#include "ggml-spec-trace.h"
+#endif
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -3910,9 +3913,19 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                ggml_spec_trace_logf("SRV_DFT_FWD_BEG t=%lld\n", (long long) ggml_spec_trace_now_ns());
+            }
+#endif
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                ggml_spec_trace_logf("SRV_DFT_FWD_END t=%lld\n", (long long) ggml_spec_trace_now_ns());
+            }
+#endif
         }
 
         // make checkpoints if needed
@@ -3962,6 +3975,11 @@ private:
                 }
             }
         });
+#ifdef SPEC_TIMING_TRACE
+        if (!drafting.empty() && ggml_spec_trace_enabled()) {
+            ggml_spec_trace_logf("SRV_DFT_POST_END t=%lld\n", (long long) ggml_spec_trace_now_ns());
+        }
+#endif
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
@@ -4669,10 +4687,26 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                ggml_spec_trace_logf("SRV_TGT_BEG t=%lld n=%d out=%d\n",
+                    (long long) ggml_spec_trace_now_ns(), (int) batch.view.size(), has_output ? 1 : 0);
+            }
+#endif
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                ggml_spec_trace_logf("SRV_TGT_PROC t=%lld\n", (long long) ggml_spec_trace_now_ns());
+            }
+#endif
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                ggml_spec_trace_logf("SRV_TGT_END t=%lld\n", (long long) ggml_spec_trace_now_ns());
+            }
+#endif
         });
 
         if (ret != 0) {
@@ -4734,7 +4768,17 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    ggml_spec_trace_logf("SRV_DFT_KV_BEG t=%lld\n", (long long) ggml_spec_trace_now_ns());
+                }
+#endif
                 ok = common_speculative_process(spec.get(), batch.view);
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    ggml_spec_trace_logf("SRV_DFT_KV_END t=%lld\n", (long long) ggml_spec_trace_now_ns());
+                }
+#endif
             });
 
             if (!ok) {
@@ -4910,6 +4954,11 @@ private:
 
             // verify and try to accept the draft
             {
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    ggml_spec_trace_logf("SRV_VERIFY_BEG t=%lld nd=%zu\n", (long long) ggml_spec_trace_now_ns(), n_draft);
+                }
+#endif
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
@@ -4977,6 +5026,12 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    ggml_spec_trace_logf("SRV_VERIFY_END t=%lld na=%zu nr=%u\n",
+                        (long long) ggml_spec_trace_now_ns(), accepted.size() - 1, n_rollback);
+                }
+#endif
 
                 slot.spec_draft = std::move(accepted);
             }

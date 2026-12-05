@@ -1,6 +1,11 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#ifdef SPEC_TIMING_TRACE
+#include "ggml-spec-trace.h"
+#include <atomic>
+#include <unordered_map>
+#endif
 
 #ifdef GGML_USE_HIP
 #define ROCBLAS_BETA_FEATURES_API
@@ -1103,6 +1108,15 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        extern std::atomic<uint32_t> g_spec_cnt_set_s;
+        g_spec_cnt_set_s.fetch_add(1, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            ggml_spec_trace_logf("COPY op=SET_SYNC name=%s bytes=%zu\n", tensor ? tensor->name : "?", size);
+        }
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1139,6 +1153,17 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        extern std::atomic<uint32_t> g_spec_cnt_set_s;
+        g_spec_cnt_set_s.fetch_add((uint32_t) n_tensors, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                ggml_spec_trace_logf("COPY op=SET_SYNC_N name=%s bytes=%zu\n", tensors[i] ? tensors[i]->name : "?", sizes[i]);
+            }
+        }
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1164,6 +1189,17 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        extern std::atomic<uint32_t> g_spec_cnt_set_s;
+        g_spec_cnt_set_s.fetch_add((uint32_t) n_tensors, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                ggml_spec_trace_logf("COPY op=SET_SYNC_N name=%s bytes=%zu\n", tensors[i] ? tensors[i]->name : "?", sizes[i]);
+            }
+        }
+    }
+#endif
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1187,6 +1223,16 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
+#ifdef SPEC_TIMING_TRACE
+        if (ggml_spec_trace_enabled()) {
+            extern std::atomic<uint32_t> g_spec_cnt_cpy_s;
+            g_spec_cnt_cpy_s.fetch_add(1, std::memory_order_relaxed);
+            if (ggml_spec_trace_copy_audit()) {
+                ggml_spec_trace_logf("COPY op=CPY_SYNC src=%s dst=%s bytes=%zu\n",
+                    src ? src->name : "?", dst ? dst->name : "?", ggml_nbytes(src));
+            }
+        }
+#endif
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -1235,6 +1281,18 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 #endif
 
     ggml_cuda_set_device(dst_ctx->device);
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        extern std::atomic<uint32_t> g_spec_cnt_cpy_s;
+        g_spec_cnt_cpy_s.fetch_add((uint32_t) n_tensors, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            for (size_t i = 0; i < n_tensors; ++i) {
+                ggml_spec_trace_logf("COPY op=CPY_SYNC_N src=%s dst=%s bytes=%zu\n",
+                    srcs[i] ? srcs[i]->name : "?", dsts[i] ? dsts[i]->name : "?", ggml_nbytes(srcs[i]));
+            }
+        }
+    }
+#endif
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
@@ -3113,12 +3171,110 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+#ifdef SPEC_TIMING_TRACE
+std::atomic<uint32_t> g_spec_cnt_set_s{0};
+std::atomic<uint32_t> g_spec_cnt_set_a{0};
+std::atomic<uint32_t> g_spec_cnt_cpy_s{0};
+std::atomic<uint32_t> g_spec_cnt_cpy_a{0};
+std::atomic<uint32_t> g_spec_cnt_get_a{0};
+
+namespace {
+struct ggml_spec_gpu_slot {
+    cudaEvent_t ev_beg = nullptr;
+    cudaEvent_t ev_end = nullptr;
+    bool pending = false;
+    uint64_t id = 0;
+    int64_t t0 = 0;
+    int64_t t1 = 0;
+    int n_nodes = 0;
+    int use_graph = 0;
+    int upd = 0;
+    int prop = 0;
+    size_t n_chunks = 0;
+    uint64_t graph_key = 0;
+    uint32_t set_s = 0, set_a = 0, cpy_s = 0, cpy_a = 0, get_a = 0;
+};
+
+struct ggml_spec_gpu_ring {
+    static constexpr int CAP = 16;
+    ggml_spec_gpu_slot slots[CAP];
+    int head = 0;
+    int tail = 0;
+    uint64_t next_id = 0;
+    void * ctx_ptr = nullptr;
+
+    ggml_spec_gpu_ring(void * p) : ctx_ptr(p) {
+        for (int i = 0; i < CAP; ++i) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&slots[i].ev_beg, 0));
+            CUDA_CHECK(cudaEventCreateWithFlags(&slots[i].ev_end, 0));
+        }
+    }
+
+    void drain(bool blocking) {
+        while (head != tail) {
+            auto & s = slots[head];
+            if (!s.pending) {
+                head = (head + 1) % CAP;
+                continue;
+            }
+#ifdef GGML_USE_HIP
+            hipError_t q = blocking ? hipEventSynchronize(s.ev_end) : hipEventQuery(s.ev_end);
+            if (q == hipErrorNotReady) {
+                break;
+            }
+            float gpu_ms = -1.0f;
+            if (q == hipSuccess) {
+                (void) hipEventElapsedTime(&gpu_ms, s.ev_beg, s.ev_end);
+            }
+#else
+            cudaError_t q = blocking ? cudaEventSynchronize(s.ev_end) : cudaEventQuery(s.ev_end);
+            if (q == cudaErrorNotReady) {
+                break;
+            }
+            float gpu_ms = -1.0f;
+            if (q == cudaSuccess) {
+                (void) cudaEventElapsedTime(&gpu_ms, s.ev_beg, s.ev_end);
+            }
+#endif
+            ggml_spec_trace_logf(
+                "GPU_GRAPH ctx=%p id=%llu t0=%lld t1=%lld gpu_ms=%.4f nodes=%d graph=%d upd=%d prop=%d chunks=%zu key=%016llx set_s=%u set_a=%u cpy_s=%u cpy_a=%u get_a=%u\n",
+                ctx_ptr, (unsigned long long) s.id, (long long) s.t0, (long long) s.t1,
+                gpu_ms, s.n_nodes, s.use_graph, s.upd, s.prop, s.n_chunks,
+                (unsigned long long) s.graph_key, s.set_s, s.set_a, s.cpy_s, s.cpy_a, s.get_a);
+            s.pending = false;
+            head = (head + 1) % CAP;
+        }
+    }
+};
+
+static ggml_spec_gpu_ring & ggml_spec_get_ring(ggml_backend_cuda_context * cuda_ctx) {
+    static std::mutex mtx;
+    static std::unordered_map<ggml_backend_cuda_context *, std::unique_ptr<ggml_spec_gpu_ring>> rings;
+    std::lock_guard<std::mutex> lk(mtx);
+    auto & ptr = rings[cuda_ctx];
+    if (!ptr) {
+        ptr = std::make_unique<ggml_spec_gpu_ring>(cuda_ctx);
+    }
+    return *ptr;
+}
+} // namespace
+#endif // SPEC_TIMING_TRACE
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        g_spec_cnt_set_a.fetch_add(1, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            ggml_spec_trace_logf("COPY op=SET_ASYNC ctx=%p name=%s bytes=%zu\n",
+                (void *) cuda_ctx, tensor ? tensor->name : "?", size);
+        }
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -3128,6 +3284,15 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        g_spec_cnt_get_a.fetch_add(1, std::memory_order_relaxed);
+        if (ggml_spec_trace_copy_audit()) {
+            ggml_spec_trace_logf("COPY op=GET_ASYNC ctx=%p name=%s bytes=%zu\n",
+                (void *) cuda_ctx, tensor ? tensor->name : "?", size);
+        }
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
@@ -3194,6 +3359,16 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
         if (src_physical == dst_physical) {
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                g_spec_cnt_cpy_a.fetch_add(1, std::memory_order_relaxed);
+                if (ggml_spec_trace_copy_audit()) {
+                    ggml_spec_trace_logf("COPY op=CPY_ASYNC_XCTX src_ctx=%p dst_ctx=%p src=%s dst=%s bytes=%zu\n",
+                        (void *) cuda_ctx_src, (void *) cuda_ctx_dst,
+                        src ? src->name : "?", dst ? dst->name : "?", ggml_nbytes(dst));
+                }
+            }
+#endif
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
         } else {
 #ifdef GGML_CUDA_NO_PEER_COPY
@@ -3215,6 +3390,15 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
     } else {
         // src and dst are on the same backend
+#ifdef SPEC_TIMING_TRACE
+        if (ggml_spec_trace_enabled()) {
+            g_spec_cnt_cpy_a.fetch_add(1, std::memory_order_relaxed);
+            if (ggml_spec_trace_copy_audit()) {
+                ggml_spec_trace_logf("COPY op=CPY_ASYNC_SAME ctx=%p src=%s dst=%s bytes=%zu\n",
+                    (void *) cuda_ctx_src, src ? src->name : "?", dst ? dst->name : "?", ggml_nbytes(dst));
+            }
+        }
+#endif
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
     }
     return true;
@@ -3224,6 +3408,11 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+#ifdef SPEC_TIMING_TRACE
+    if (ggml_spec_trace_enabled()) {
+        ggml_spec_get_ring(cuda_ctx).drain(false);
+    }
+#endif
 
     GGML_UNUSED(backend);
 }
@@ -3744,6 +3933,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     uint64_t graph_key = 0;
+#ifdef SPEC_TIMING_TRACE
+    const bool spec_tr = ggml_spec_trace_enabled();
+    const int64_t spec_t0 = spec_tr ? ggml_spec_trace_now_ns() : 0;
+    bool spec_prop_changed = false;
+#endif
 
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
@@ -3757,6 +3951,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+#ifdef SPEC_TIMING_TRACE
+            spec_prop_changed = properties_changed;
+#endif
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -3797,6 +3994,33 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif
+#ifdef SPEC_TIMING_TRACE
+    ggml_spec_gpu_slot * spec_slot = nullptr;
+    if (spec_tr) {
+        auto & ring = ggml_spec_get_ring(cuda_ctx);
+        ring.drain(false);
+        int next_tail = (ring.tail + 1) % ggml_spec_gpu_ring::CAP;
+        if (next_tail == ring.head) {
+            ring.drain(true);
+        }
+        spec_slot = &ring.slots[ring.tail];
+        ring.tail = next_tail;
+        spec_slot->pending   = true;
+        spec_slot->id        = ring.next_id++;
+        spec_slot->t0        = spec_t0;
+        spec_slot->n_nodes   = cgraph->n_nodes;
+        spec_slot->use_graph = use_cuda_graph ? 1 : 0;
+        spec_slot->upd       = cuda_graph_update_required ? 1 : 0;
+        spec_slot->prop      = spec_prop_changed ? 1 : 0;
+        spec_slot->graph_key = graph_key;
+        spec_slot->set_s     = g_spec_cnt_set_s.exchange(0, std::memory_order_relaxed);
+        spec_slot->set_a     = g_spec_cnt_set_a.exchange(0, std::memory_order_relaxed);
+        spec_slot->cpy_s     = g_spec_cnt_cpy_s.exchange(0, std::memory_order_relaxed);
+        spec_slot->cpy_a     = g_spec_cnt_cpy_a.exchange(0, std::memory_order_relaxed);
+        spec_slot->get_a     = g_spec_cnt_get_a.exchange(0, std::memory_order_relaxed);
+        CUDA_CHECK(cudaEventRecord(spec_slot->ev_beg, cuda_ctx->stream()));
+    }
+#endif
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3808,6 +4032,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+#ifdef SPEC_TIMING_TRACE
+    if (spec_slot) {
+        CUDA_CHECK(cudaEventRecord(spec_slot->ev_end, cuda_ctx->stream()));
+        spec_slot->t1 = ggml_spec_trace_now_ns();
+#ifdef USE_CUDA_GRAPH
+        spec_slot->n_chunks = use_cuda_graph ? graph->instances.size() : 0;
+#else
+        spec_slot->n_chunks = 0;
+#endif
+    }
+#endif
 
     return GGML_STATUS_SUCCESS;
 }
