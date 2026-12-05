@@ -315,6 +315,14 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     return (ne_any_bit >> 7) * 0xff;
 }
 
+// Fast bit-exact 4-byte sign negation when every byte of grid is in [1, 127] (guaranteed for all IQ2/IQ3 grids).
+// Replaces HIP's emulated __vcmpne4 + __vsub4 (~21 ops) with 5 single-cycle VALU instructions and zero carry.
+static __device__ __forceinline__ int ggml_hip_iq_negate4_nibble(const int grid, const uint32_t nibble4) {
+    const uint32_t s = __umul24(nibble4 & 0x0Fu, 0x00204081u) & 0x01010101u;
+    const uint32_t m = (s << 8) - s;
+    return (int)((((uint32_t)grid) ^ m) + s);
+}
+
 // v_perm_b32 with selector bytes in [0, 7]: 0-3 pick bytes of lo, 4-7 pick bytes of hi.
 static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, const uint32_t lo, const uint32_t sel) {
 #if __has_builtin(__builtin_amdgcn_is_invocable)

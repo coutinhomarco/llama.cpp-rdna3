@@ -558,6 +558,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
+    static const int64_t vocab_trim = []() -> int64_t {
+        const char * env = std::getenv("GGML_RDNA3_DFLASH2_VOCAB_TRIM");
+        return env ? std::strtoll(env, nullptr, 10) : 0;
+    }();
+    if (vocab_trim > 0 && vocab_trim < output->ne[1] && n_outputs == 0 && !model.d2t && model.dflash_selector_hidden) {
+        output = ggml_view_2d(ctx0, output, output->ne[0], vocab_trim, output->nb[1], 0);
+    }
     cur = build_lora_mm(output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary

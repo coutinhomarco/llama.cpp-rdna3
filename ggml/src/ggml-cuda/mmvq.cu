@@ -730,6 +730,83 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+#if defined(GGML_USE_HIP)
+template <int ncols_dst, int rows_per_cuda_block>
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_batched(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ y,
+        const int kby, const int stride_col_y, const int kbx, const int iqs,
+        const int row_i, float (&tmp)[ncols_dst][rows_per_cuda_block]) {
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+
+    int vl[VDR_Q6_K_Q8_1_MMVQ];
+    int vh[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        vl[j] = get_int_b2(bq6_K->ql, iqs + j);
+        vh[j] = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
+    }
+
+    const int sc0 = bq6_K->scales[scale_offset + 0];
+    const int sc1 = bq6_K->scales[scale_offset + 4];
+    const float d6 = __half2float(bq6_K->d);
+
+    // Unpack signed int8 weights ONCE across all ncols_dst columns:
+    // Each byte of (vil | vih) is in [0, 63]; (raw + 0x60606060) ^ 0x80808080 == (int8)(raw - 32) with zero carry.
+    int w0[VDR_Q6_K_Q8_1_MMVQ];
+    int w1[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        const uint32_t raw0 = (uint32_t)(((vl[j] >> 0) & 0x0F0F0F0F) | (((vh[j] >> 0) << 4) & 0x30303030));
+        const uint32_t raw1 = (uint32_t)(((vl[j] >> 4) & 0x0F0F0F0F) | (((vh[j] >> 4) << 4) & 0x30303030));
+        w0[j] = (int)((raw0 + 0x60606060u) ^ 0x80808080u);
+        w1[j] = (int)((raw1 + 0x60606060u) ^ 0x80808080u);
+    }
+
+    const int u_off = iqs % QI8_1;
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        const block_q8_1 * bq8 = &y[c*stride_col_y + kby + bq8_offset];
+        int sumi0 = 0;
+        int sumi1 = 0;
+#pragma unroll
+        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            sumi0 = ggml_cuda_dp4a(w0[j], get_int_b4(bq8[0].qs, u_off + j), sumi0);
+            sumi1 = ggml_cuda_dp4a(w1[j], get_int_b4(bq8[2].qs, u_off + j), sumi1);
+        }
+        const float sumf = fmaf(__low2float(bq8[2].ds), (float)(sumi1 * sc1), __low2float(bq8[0].ds) * (float)(sumi0 * sc0));
+        tmp[c][row_i] += d6 * sumf;
+    }
+}
+
+template <int ncols_dst, int rows_per_cuda_block>
+static __device__ __forceinline__ void vec_dot_q8_0_q8_1_batched(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ y,
+        const int kby, const int stride_col_y, const int kbx, const int iqs,
+        const int row_i, float (&tmp)[ncols_dst][rows_per_cuda_block]) {
+    const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
+    int v[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+        v[i] = get_int_b2(bq8_0->qs, iqs + i);
+    }
+    const float d0 = __half2float(bq8_0->d);
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        const block_q8_1 * bq8 = &y[c*stride_col_y + kby];
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+            sumi = ggml_cuda_dp4a(v[i], get_int_b4(bq8->qs, iqs + i), sumi);
+        }
+        tmp[c][row_i] += (d0 * __low2float(bq8->ds)) * (float) sumi;
+    }
+}
+#endif
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -879,16 +956,45 @@ static __global__ void mul_mat_vec_q(
         }
 #endif
 
-#pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+#if defined(GGML_USE_HIP)
+        if constexpr (ncols_dst >= 2 && type == GGML_TYPE_Q6_K) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                vec_dot_q6_K_q8_1_batched<ncols_dst, rows_per_cuda_block>(
+                    vx, y, kby, stride_col_y, kbx_offset + i*stride_row_x + kbx, kqs, i, tmp);
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        vec_dot_q6_K_q8_1_batched<ncols_dst, rows_per_cuda_block>(
+                            vgate, y, kby, stride_col_y, kbx_offset + i*stride_row_x + kbx, kqs, i, tmp_gate);
+                    }
+                }
+            }
+        } else if constexpr (ncols_dst >= 2 && type == GGML_TYPE_Q8_0) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                vec_dot_q8_0_q8_1_batched<ncols_dst, rows_per_cuda_block>(
+                    vx, y, kby, stride_col_y, kbx_offset + i*stride_row_x + kbx, kqs, i, tmp);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        vec_dot_q8_0_q8_1_batched<ncols_dst, rows_per_cuda_block>(
+                            vgate, y, kby, stride_col_y, kbx_offset + i*stride_row_x + kbx, kqs, i, tmp_gate);
+                    }
+                }
+            }
+        } else
+#endif
+        {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
                     }
                 }
             }
