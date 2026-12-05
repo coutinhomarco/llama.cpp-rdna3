@@ -1355,22 +1355,40 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
 
     const int nunits = ne00 / QK_K;
 
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
-    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
-        ne11, ne12, ne13, stream);
+    const int4 * src1_q_ptr = nullptr;
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool());
+#ifdef GGML_USE_HIP
+    static const bool rdna3_gdn_mmq_norm = []() {
+        const char * s = std::getenv("GGML_RDNA3_GDN_MMQ_NORM");
+        return s && s[0] != '0';
+    }();
+    if (rdna3_gdn_mmq_norm && ctx.rdna3_cache.enabled && src1->type == GGML_TYPE_F32 &&
+            ne12 == 1 && ne13 == 1 && ne11 <= MMQ_FEW_WMMA_NCOLS &&
+            mmq_few_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_DS4) {
+        if (char * hit = ctx.rdna3_cache.lookup(src1->data, ne10, ne11, src1->nb[1], uint8_t(2))) {
+            src1_q_ptr = reinterpret_cast<const int4 *>(hit);
+        }
+    }
+#endif
+    if (!src1_q_ptr) {
+        src1_q.alloc(int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
+        quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
+            ne11, ne12, ne13, stream);
+        src1_q_ptr = src1_q.get();
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q4_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q5_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q5_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_Q6_K:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q6_K>(src0, src1, dst, src1_q_ptr, stream);
             break;
         case GGML_TYPE_IQ4_NL:
-            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q.get(), stream);
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_IQ4_NL>(src0, src1, dst, src1_q_ptr, stream);
             break;
         default:
             GGML_ABORT("unsupported type for few-row MMQ with WMMA");

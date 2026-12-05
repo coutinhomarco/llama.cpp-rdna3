@@ -176,6 +176,16 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     ggml_tensor * win_cols = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
     GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
 
+    // Phase 4B-2: When GGML_RDNA3_GDN_FUSE_CONV_PREP=1, schedule x before conv_hist GET_ROWS
+    // so GET_ROWS -> CONCAT -> CPY -> (sp gather) -> SSM_CONV -> SILU -> L2Norm are contiguous.
+    static const bool rdna3_fuse_conv_prep = []() {
+        const char * s = std::getenv("GGML_RDNA3_GDN_FUSE_CONV_PREP");
+        return s && s[0] != '0';
+    }();
+    if (rdna3_fuse_conv_prep) {
+        ggml_build_forward_expand(gf, x);
+    }
+
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);

@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "quantize.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -100,7 +101,7 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, bool emit_q8 = false>
+template <bool gated, bool emit_q8 = false, bool emit_mmq_wmma = false>
 static __global__ void dsv4_hc_pre_f32(
         const float * x,
         const float * weights,
@@ -118,7 +119,8 @@ static __global__ void dsv4_hc_pre_f32(
         int64_t sd1,
         float   scale,
         block_q8_1 * __restrict__ q8_out,
-        int64_t n_embd_padded) {
+        int64_t n_embd_padded,
+        int4 * __restrict__ mmq_q8_out) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -147,12 +149,14 @@ static __global__ void dsv4_hc_pre_f32(
     const float out_val = scale * sum;
     dst[i0*sd0 + it*sd1] = out_val;
 
+    float amax = 0.0f;
+    if constexpr (emit_q8 || emit_mmq_wmma) {
+        amax = warp_reduce_max<32>(fabsf(out_val));
+    }
+
     if constexpr (emit_q8) {
         const int lane = threadIdx.x & 31;
-        float amax = fabsf(out_val);
-        float qsum = out_val;
-        amax = warp_reduce_max<32>(amax);
-        qsum = warp_reduce_sum<32>(qsum);
+        float qsum = warp_reduce_sum<32>(out_val);
         const float d = amax / 127.0f;
         const int8_t q = (amax > 0.0f) ? (int8_t) lrintf(out_val * (127.0f / amax)) : 0;
         const int64_t blk_idx = it * (n_embd_padded / QK8_1) + (i0 >> 5);
@@ -162,6 +166,34 @@ static __global__ void dsv4_hc_pre_f32(
         }
     } else {
         GGML_UNUSED_VARS(q8_out, n_embd_padded);
+    }
+
+    if constexpr (emit_mmq_wmma) {
+        // Exact match to quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_DS4, true>
+        const int lane = threadIdx.x & 31;
+        const int s    = (int) ((i0 & 255) >> 5); // 0..7
+        const int64_t unit = i0 >> 8;
+        int4 * yg = mmq_q8_out + unit * MMQ_FEW_WMMA_Q8_1_INT4;
+        const float d_inv = (amax == 0.0f) ? 0.0f : (127.0f / amax);
+        const int8_t qm = (int8_t) roundf(out_val * d_inv);
+        const float dm = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
+        const float sum_m = dm * float(warp_reduce_sum<32>((int) qm));
+        ((int8_t *) yg)[(s * MMQ_FEW_WMMA_NCOLS + (int) it) * 32 + lane] = qm;
+        if (lane == 0) {
+            int * ds = (int *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + ((int) it & 1)) * 8 + ((int) it >> 1);
+            *(half2 *) ds = make_half2(dm, sum_m);
+        }
+        if (it == 0) {
+            for (int g = (int) n_tokens; g < MMQ_FEW_WMMA_NCOLS; ++g) {
+                ((int8_t *) yg)[(s * MMQ_FEW_WMMA_NCOLS + g) * 32 + lane] = 0;
+                if (lane == 0) {
+                    int * ds = (int *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + (g & 1)) * 8 + (g >> 1);
+                    *ds = 0;
+                }
+            }
+        }
+    } else {
+        GGML_UNUSED(mmq_q8_out);
     }
 }
 
@@ -291,8 +323,13 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     block_q8_1 * q8_out = nullptr;
+    int4 * mmq_q8_out = nullptr;
     const int64_t n_embd_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
 #ifdef GGML_USE_HIP
+    static const bool rdna3_gdn_mmq_norm = []() {
+        const char * s = std::getenv("GGML_RDNA3_GDN_MMQ_NORM");
+        return s && s[0] != '0';
+    }();
     if (ctx.rdna3_cache.enabled) {
         ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
         if (gated && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_RDNA3 &&
@@ -302,19 +339,26 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const size_t q8_bytes = size_t(n_tokens) * size_t(n_embd_padded / QK8_1) * sizeof(block_q8_1);
             q8_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
                 dst->data, ggml_nbytes(dst), n_embd, n_tokens, dst->nb[1], uint8_t(0), q8_bytes));
+            if (rdna3_gdn_mmq_norm && n_tokens >= 2 && (n_embd % QK_K) == 0) {
+                const size_t mmq_bytes = size_t(n_embd / QK_K) * MMQ_FEW_WMMA_Q8_1_INT4 * sizeof(int4);
+                mmq_q8_out = reinterpret_cast<int4 *>(ctx.rdna3_cache.allocate(
+                    dst->data, ggml_nbytes(dst), n_embd, n_tokens, dst->nb[1], uint8_t(2), mmq_bytes));
+            }
         }
     }
 #endif
 
-    auto kernel = q8_out ? dsv4_hc_pre_f32<true, true>
-                         : (gated ? dsv4_hc_pre_f32<true, false> : dsv4_hc_pre_f32<false, false>);
+    auto kernel = (q8_out && mmq_q8_out) ? dsv4_hc_pre_f32<true, true, true>
+                : (q8_out                ? dsv4_hc_pre_f32<true, true, false>
+                : (gated                 ? dsv4_hc_pre_f32<true, false, false>
+                                         : dsv4_hc_pre_f32<false, false, false>));
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
             nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float),
-            scale, q8_out, n_embd_padded);
+            scale, q8_out, n_embd_padded, mmq_q8_out);
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
