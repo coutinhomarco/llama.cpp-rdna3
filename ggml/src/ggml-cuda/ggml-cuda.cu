@@ -3211,10 +3211,11 @@ static __global__ void rdna3_batched_d2d_copy(const uint8_t * __restrict__ slab,
 }
 
 struct rdna3_h2d_staging_slot {
-    uint8_t   * h_buf = nullptr;
-    uint8_t   * d_buf = nullptr;
-    cudaEvent_t ev    = nullptr;
-    bool        used  = false;
+    uint8_t   * h_buf     = nullptr;
+    uint8_t   * h_dev_ptr = nullptr;
+    uint8_t   * d_buf     = nullptr;
+    cudaEvent_t ev        = nullptr;
+    bool        used      = false;
 };
 
 struct rdna3_h2d_staging_ring {
@@ -3226,13 +3227,36 @@ struct rdna3_h2d_staging_ring {
 
     explicit rdna3_h2d_staging_ring(int dev) : device(dev) {
         ggml_cuda_set_device(dev);
+#ifdef GGML_USE_HIP
+        static const bool use_mapped = []() {
+            const char * s = getenv("GGML_RDNA3_MAPPED_H2D");
+            return s && strcmp(s, "0") != 0;
+        }();
+#endif
         for (int i = 0; i < N_SLOTS; ++i) {
 #ifdef GGML_USE_HIP
-            CUDA_CHECK(hipHostMalloc((void **) &slots[i].h_buf, SLOT_BYTES, hipHostMallocDefault));
+            if (use_mapped) {
+                if (hipHostMalloc((void **) &slots[i].h_buf, SLOT_BYTES, hipHostMallocMapped | hipHostMallocWriteCombined) == hipSuccess &&
+                    hipHostGetDevicePointer((void **) &slots[i].h_dev_ptr, slots[i].h_buf, 0) == hipSuccess) {
+                    slots[i].d_buf = nullptr;
+                } else {
+                    (void) hipGetLastError();
+                    if (slots[i].h_buf) {
+                        (void) hipHostFree(slots[i].h_buf);
+                        slots[i].h_buf = nullptr;
+                    }
+                    slots[i].h_dev_ptr = nullptr;
+                    CUDA_CHECK(hipHostMalloc((void **) &slots[i].h_buf, SLOT_BYTES, hipHostMallocDefault));
+                    CUDA_CHECK(cudaMalloc((void **) &slots[i].d_buf, SLOT_BYTES));
+                }
+            } else {
+                CUDA_CHECK(hipHostMalloc((void **) &slots[i].h_buf, SLOT_BYTES, hipHostMallocDefault));
+                CUDA_CHECK(cudaMalloc((void **) &slots[i].d_buf, SLOT_BYTES));
+            }
 #else
             CUDA_CHECK(cudaMallocHost((void **) &slots[i].h_buf, SLOT_BYTES));
-#endif
             CUDA_CHECK(cudaMalloc((void **) &slots[i].d_buf, SLOT_BYTES));
+#endif
             CUDA_CHECK(cudaEventCreateWithFlags(&slots[i].ev, cudaEventDisableTiming));
         }
     }
@@ -3350,8 +3374,13 @@ static bool ggml_backend_cuda_set_tensors_staged_async(
 #endif
 
     cudaStream_t stream = cuda_ctx->stream();
-    CUDA_CHECK(cudaMemcpyAsync(slot.d_buf, slot.h_buf, total_bytes, cudaMemcpyHostToDevice, stream));
-    rdna3_batched_d2d_copy<<<(uint32_t) n_tensors, 64, 0, stream>>>(slot.d_buf, (uint32_t) n_tensors);
+    if (slot.h_dev_ptr != nullptr) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        rdna3_batched_d2d_copy<<<(uint32_t) n_tensors, 64, 0, stream>>>(slot.h_dev_ptr, (uint32_t) n_tensors);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(slot.d_buf, slot.h_buf, total_bytes, cudaMemcpyHostToDevice, stream));
+        rdna3_batched_d2d_copy<<<(uint32_t) n_tensors, 64, 0, stream>>>(slot.d_buf, (uint32_t) n_tensors);
+    }
     CUDA_CHECK(cudaEventRecord(slot.ev, stream));
     slot.used = true;
     ring.cur = (ring.cur + 1) % rdna3_h2d_staging_ring::N_SLOTS;
