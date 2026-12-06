@@ -384,4 +384,617 @@ bool ggml_cuda_op_rdna3_indexer_topk_mask(
     }
     return true;
 }
+
+// ============================================================================
+// WS-18B: Multi-WG Parallel Top-K -> Compact kv_rows[B][MAX_ACTIVE] + kv_count[B]
+// Zero cooperative launch (uses RDNA3 coherent atomic last-block glc/ACQ_REL),
+// zero dense -INF mask fill, 100% HIP-Graph replay safe (self-zeroing state).
+// ============================================================================
+
+static __device__ __forceinline__ void rdna3_scan256_find_kth(
+        const uint32_t * __restrict__ s_hist,
+        const int n_bins_per_thr, // 4 (1024 bins) or 16 (4096 bins)
+        const uint32_t k_target,
+        const int tid,
+        uint32_t * s_warp,
+        uint32_t & out_bin,
+        uint32_t & out_rem,
+        bool & out_found,
+        uint32_t & out_total) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t lsum = 0u;
+    const int base_bin = tid * n_bins_per_thr;
+    for (int j = 0; j < n_bins_per_thr; ++j) {
+        lsum += s_hist[base_bin + j];
+    }
+    uint32_t w_inc = lsum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up(w_inc, off, 32);
+        if (lane >= off) {
+            w_inc += up;
+        }
+    }
+    if (lane == 31) {
+        s_warp[warp] = w_inc;
+    }
+    __syncthreads();
+    uint32_t w_base = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) {
+            w_base += s_warp[w];
+        }
+    }
+    const uint32_t t_base = w_base + (w_inc - lsum);
+    const uint32_t t_end  = w_base + w_inc;
+    out_total = w_base + s_warp[7];
+    out_found = (t_base < k_target && t_end >= k_target);
+    if (out_found) {
+        uint32_t acc = t_base;
+        for (int j = 0; j < n_bins_per_thr; ++j) {
+            const uint32_t c = s_hist[base_bin + j];
+            if (acc + c >= k_target) {
+                out_bin = (uint32_t)(base_bin + j);
+                out_rem = k_target - acc;
+                break;
+            }
+            acc += c;
+        }
+    }
+}
+
+static __global__ __launch_bounds__(256, 4) void rdna3_qsa_topk_hist_kernel(
+        const float * __restrict__ score,
+        uint32_t    * __restrict__ g_hist,       // [B, 4096]
+        uint32_t    * __restrict__ g_done,       // [B]
+        uint32_t    * __restrict__ g_thresh_bin, // [B]
+        uint32_t    * __restrict__ g_rem_ties,   // [B]
+        const int64_t n_pool,
+        const int64_t n_top,
+        const int64_t ss0,
+        const int64_t ss1) {
+    const int tid = threadIdx.x; // 0..255
+    const int bx  = blockIdx.x;
+    const int G   = gridDim.x;
+    const int b   = blockIdx.y;
+
+    __shared__ uint32_t s_hist[4096];
+    __shared__ uint32_t s_warp[8];
+    __shared__ int      s_last;
+
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        s_hist[tid + j * 256] = 0u;
+    }
+    __syncthreads();
+
+    const float * score_row = score + (int64_t) b * ss1;
+    const int64_t chunk     = (n_pool + G - 1) / G;
+    const int64_t p_beg     = (int64_t) bx * chunk;
+    const int64_t p_end     = min(n_pool, p_beg + chunk);
+
+    const int lane_h = tid & 31;
+    for (int64_t p_base = p_beg; p_base < p_end; p_base += 256) {
+        const int64_t p = p_base + tid;
+        bool is_zero = false;
+        if (p < p_end) {
+            const float sv = score_row[p * ss0];
+            if (sv == 0.0f) {
+                is_zero = true;
+            } else if (sv > -INFINITY) {
+                const uint32_t key = rdna3_float_to_desc_key(sv);
+                atomicAdd(&s_hist[key >> 20], 1u);
+            }
+        }
+        const uint32_t z_cnt = (uint32_t) __popcll(__ballot(is_zero));
+        if (lane_h == 0 && z_cnt > 0u) {
+            atomicAdd(&s_hist[2047], z_cnt);
+        }
+    }
+    __syncthreads();
+
+    uint32_t * g_hist_b = g_hist + (size_t) b * 4096;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int idx = tid + j * 256;
+        const uint32_t c = s_hist[idx];
+        if (c) {
+            __hip_atomic_fetch_add(&g_hist_b[idx], c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+    __threadfence();
+
+    if (tid == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(&g_done[b], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = (prev == (uint32_t)(G - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) {
+        return;
+    }
+
+    if (tid == 0) {
+        __hip_atomic_store(&g_done[b], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+
+    // Load global histogram coherently into registers + self-zero g_hist_b for HIP graph replay
+    uint32_t c[16];
+    uint32_t lsum = 0u;
+    const int base_bin = tid * 16;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint32_t v = __hip_atomic_load(&g_hist_b[base_bin + j], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        c[j] = v;
+        lsum += v;
+        if (v) {
+            __hip_atomic_store(&g_hist_b[base_bin + j], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t w_inc = lsum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t up = __shfl_up(w_inc, off, 32);
+        if (lane >= off) {
+            w_inc += up;
+        }
+    }
+    if (lane == 31) {
+        s_warp[warp] = w_inc;
+    }
+    __syncthreads();
+
+    uint32_t w_base = 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) {
+            w_base += s_warp[w];
+        }
+    }
+    const uint32_t t_base = w_base + (w_inc - lsum);
+    const uint32_t t_end  = w_base + w_inc;
+
+    const uint32_t k_target = (uint32_t) n_top;
+    if (t_base < k_target && t_end >= k_target) {
+        uint32_t acc = t_base;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (acc + c[j] >= k_target) {
+                __hip_atomic_store(&g_thresh_bin[b], (uint32_t)(base_bin + j), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&g_rem_ties[b], k_target - acc, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                break;
+            }
+            acc += c[j];
+        }
+    }
+    if (tid == 255 && t_end < k_target) {
+        __hip_atomic_store(&g_thresh_bin[b], 4096u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&g_rem_ties[b], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+static __device__ __forceinline__ void rdna3_emit_pool_cells(
+        const int64_t p,
+        const int32_t * __restrict__ blocks,
+        const int64_t n_blk,
+        const int64_t sb0,
+        const int64_t sb1,
+        const int64_t n_kv,
+        int32_t * __restrict__ kv_rows_b,
+        uint32_t * __restrict__ g_emit_b,
+        const uint32_t max_active) {
+    if (!blocks) {
+        if (p >= 0 && p < n_kv) {
+            const uint32_t pos = __hip_atomic_fetch_add(g_emit_b, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (pos < max_active) {
+                kv_rows_b[pos] = (int32_t) p;
+            }
+        }
+        return;
+    }
+    int32_t vals[8];
+    uint32_t vc = 0u;
+    for (int64_t k = 0; k < n_blk; ++k) {
+        const int32_t c = blocks[k * sb0 + p * sb1];
+        if (c >= 0 && c < n_kv) {
+            if (vc < 8u) {
+                vals[vc] = c;
+            }
+            ++vc;
+        }
+    }
+    if (vc > 0u) {
+        const uint32_t base = __hip_atomic_fetch_add(g_emit_b, vc, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if (vc <= 8u) {
+            for (uint32_t j = 0; j < vc; ++j) {
+                if (base + j < max_active) {
+                    kv_rows_b[base + j] = vals[j];
+                }
+            }
+        } else {
+            uint32_t j = 0;
+            for (int64_t k = 0; k < n_blk; ++k) {
+                const int32_t c = blocks[k * sb0 + p * sb1];
+                if (c >= 0 && c < n_kv) {
+                    if (base + j < max_active) {
+                        kv_rows_b[base + j] = c;
+                    }
+                    ++j;
+                }
+            }
+        }
+    }
+}
+
+static __global__ __launch_bounds__(256, 4) void rdna3_qsa_topk_emit_kernel(
+        const float   * __restrict__ score,
+        const int32_t * __restrict__ blocks,
+        const int32_t * __restrict__ extra,
+        const uint32_t * __restrict__ g_thresh_bin, // [B]
+        const uint32_t * __restrict__ g_rem_ties,   // [B]
+        uint32_t      * __restrict__ g_done,        // [B]
+        uint32_t      * __restrict__ g_emit_cnt,    // [B]
+        uint32_t      * __restrict__ g_tie_cnt,     // [B]
+        uint32_t      * __restrict__ g_tie_keys,    // [B, MAX_TIES]
+        int32_t       * __restrict__ g_tie_pools,   // [B, MAX_TIES]
+        int32_t       * __restrict__ kv_rows,       // [B, MAX_ACTIVE]
+        int32_t       * __restrict__ kv_count,      // [B]
+        const int64_t n_kv,
+        const int64_t n_pool,
+        const int64_t n_blk,
+        const int64_t n_extra,
+        const int64_t ss0, const int64_t ss1,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1) {
+    constexpr uint32_t MAX_ACTIVE = ggml_backend_cuda_context::rdna3_qsa_sparse_buf::MAX_ACTIVE;
+    constexpr uint32_t MAX_TIES   = ggml_backend_cuda_context::rdna3_qsa_sparse_buf::MAX_TIES;
+
+    const int tid = threadIdx.x;
+    const int bx  = blockIdx.x;
+    const int G   = gridDim.x;
+    const int b   = blockIdx.y;
+
+    const uint32_t thresh_bin = g_thresh_bin[b];
+    const uint32_t rem_ties   = g_rem_ties[b];
+
+    const float * score_row = score + (int64_t) b * ss1;
+    int32_t * kv_rows_b     = kv_rows + (size_t) b * MAX_ACTIVE;
+    uint32_t * tie_keys_b   = g_tie_keys  + (size_t) b * MAX_TIES;
+    int32_t  * tie_pools_b  = g_tie_pools + (size_t) b * MAX_TIES;
+
+    const int64_t chunk = (n_pool + G - 1) / G;
+    const int64_t p_beg = (int64_t) bx * chunk;
+    const int64_t p_end = min(n_pool, p_beg + chunk);
+
+    for (int64_t p = p_beg + tid; p < p_end; p += 256) {
+        const float sv = score_row[p * ss0];
+        if (sv > -INFINITY) {
+            const uint32_t key = rdna3_float_to_desc_key(sv);
+            const uint32_t bin = key >> 20;
+            if (bin < thresh_bin) {
+                rdna3_emit_pool_cells(p, blocks, n_blk, sb0, sb1, n_kv, kv_rows_b, &g_emit_cnt[b], MAX_ACTIVE);
+            } else if (bin == thresh_bin && rem_ties > 0u) {
+                const uint32_t t_idx = __hip_atomic_fetch_add(&g_tie_cnt[b], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                if (t_idx < MAX_TIES) {
+                    __hip_atomic_store(&tie_keys_b[t_idx],  key,        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __hip_atomic_store(&tie_pools_b[t_idx], (int32_t)p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+        }
+    }
+    __threadfence();
+
+    __shared__ int s_last;
+    if (tid == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(&g_done[b], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = (prev == (uint32_t)(G - 1)) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!s_last) {
+        return;
+    }
+
+    // Last block resolves ties in thresh_bin (exact key DESC, pool_idx ASC), appends tail_idxs, writes kv_count, resets counters.
+    const uint32_t n_ties = __hip_atomic_load(&g_tie_cnt[b], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+
+    __shared__ uint32_t s_h[1024];
+    __shared__ uint32_t s_tk[2048];
+    __shared__ uint32_t s_warp[8];
+    __shared__ uint32_t s_sel_bin;
+    __shared__ uint32_t s_sel_rem;
+    __shared__ uint32_t s_eq_cnt;
+    __shared__ uint32_t s_ties_taken;
+
+    if (rem_ties > 0u && n_ties > 0u) {
+        if (n_ties <= MAX_TIES) {
+            if (n_ties <= rem_ties) {
+                for (uint32_t i = tid; i < n_ties; i += 256) {
+                    const int32_t p = __hip_atomic_load(&tie_pools_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    rdna3_emit_pool_cells((int64_t) p, blocks, n_blk, sb0, sb1, n_kv, kv_rows_b, &g_emit_cnt[b], MAX_ACTIVE);
+                }
+            } else {
+                const bool use_lds_tk = (n_ties <= 2048u);
+                if (use_lds_tk) {
+                    for (uint32_t i = tid; i < n_ties; i += 256) {
+                        s_tk[i] = __hip_atomic_load(&tie_keys_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    __syncthreads();
+                }
+                auto load_tk = [&](uint32_t idx) -> uint32_t {
+                    return use_lds_tk ? s_tk[idx] : __hip_atomic_load(&tie_keys_b[idx], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                };
+
+                // Pass 0: bits 19..10 (1024 bins)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) s_h[tid + j * 256] = 0u;
+                __syncthreads();
+                for (uint32_t i = tid; i < n_ties; i += 256) {
+                    const uint32_t key = load_tk(i);
+                    atomicAdd(&s_h[(key >> 10) & 0x3FFu], 1u);
+                }
+                __syncthreads();
+                uint32_t b0 = 0u, rem0 = 0u, tot0 = 0u; bool found0 = false;
+                rdna3_scan256_find_kth(s_h, 4, rem_ties, tid, s_warp, b0, rem0, found0, tot0);
+                if (found0) { s_sel_bin = b0; s_sel_rem = rem0; }
+                __syncthreads();
+                const uint32_t k_b0  = s_sel_bin;
+                const uint32_t k_rem0 = s_sel_rem;
+
+                // Pass 1: bits 9..0 (1024 bins)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) s_h[tid + j * 256] = 0u;
+                __syncthreads();
+                for (uint32_t i = tid; i < n_ties; i += 256) {
+                    const uint32_t key = load_tk(i);
+                    if (((key >> 10) & 0x3FFu) == k_b0) {
+                        atomicAdd(&s_h[key & 0x3FFu], 1u);
+                    }
+                }
+                __syncthreads();
+                uint32_t b1 = 0u, rem1 = 0u, tot1 = 0u; bool found1 = false;
+                rdna3_scan256_find_kth(s_h, 4, k_rem0, tid, s_warp, b1, rem1, found1, tot1);
+                if (found1) { s_sel_bin = b1; s_sel_rem = rem1; }
+                if (tid == 0) { s_eq_cnt = 0u; }
+                __syncthreads();
+
+                const uint32_t exact_thresh = (thresh_bin << 20) | (k_b0 << 10) | s_sel_bin;
+                const uint32_t exact_rem    = s_sel_rem;
+
+                // Emit strictly better keys, count exact-key ties
+                for (uint32_t i = tid; i < n_ties; i += 256) {
+                    const uint32_t key = load_tk(i);
+                    if (key < exact_thresh) {
+                        const int32_t p = __hip_atomic_load(&tie_pools_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                        rdna3_emit_pool_cells((int64_t) p, blocks, n_blk, sb0, sb1, n_kv, kv_rows_b, &g_emit_cnt[b], MAX_ACTIVE);
+                    } else if (key == exact_thresh) {
+                        atomicAdd(&s_eq_cnt, 1u);
+                    }
+                }
+                __syncthreads();
+
+                if (s_eq_cnt <= exact_rem) {
+                    for (uint32_t i = tid; i < n_ties; i += 256) {
+                        const uint32_t key = load_tk(i);
+                        if (key == exact_thresh) {
+                            const int32_t p = __hip_atomic_load(&tie_pools_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                            rdna3_emit_pool_cells((int64_t) p, blocks, n_blk, sb0, sb1, n_kv, kv_rows_b, &g_emit_cnt[b], MAX_ACTIVE);
+                        }
+                    }
+                } else {
+                    // Exact lowest-pool_idx tie-breaking via 2-pass 10-bit radix on pool_idx (supports up to 1M pools)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) s_h[tid + j * 256] = 0u;
+                    __syncthreads();
+                    for (uint32_t i = tid; i < n_ties; i += 256) {
+                        const uint32_t key = load_tk(i);
+                        if (key == exact_thresh) {
+                            const uint32_t pu = (uint32_t) __hip_atomic_load(&tie_pools_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                            atomicAdd(&s_h[(pu >> 10) & 0x3FFu], 1u);
+                        }
+                    }
+                    __syncthreads();
+                    uint32_t pb0 = 0u, prem0 = 0u, ptot0 = 0u; bool pfound0 = false;
+                    rdna3_scan256_find_kth(s_h, 4, exact_rem, tid, s_warp, pb0, prem0, pfound0, ptot0);
+                    if (pfound0) { s_sel_bin = pb0; s_sel_rem = prem0; }
+                    __syncthreads();
+                    const uint32_t k_pb0  = s_sel_bin;
+                    const uint32_t k_prem = s_sel_rem;
+
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) s_h[tid + j * 256] = 0u;
+                    __syncthreads();
+                    for (uint32_t i = tid; i < n_ties; i += 256) {
+                        const uint32_t key = load_tk(i);
+                        if (key == exact_thresh) {
+                            const uint32_t pu = (uint32_t) __hip_atomic_load(&tie_pools_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                            if (((pu >> 10) & 0x3FFu) == k_pb0) {
+                                atomicAdd(&s_h[pu & 0x3FFu], 1u);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    uint32_t pb1 = 0u, prem1 = 0u, ptot1 = 0u; bool pfound1 = false;
+                    rdna3_scan256_find_kth(s_h, 4, k_prem, tid, s_warp, pb1, prem1, pfound1, ptot1);
+                    if (pfound1) { s_sel_bin = pb1; }
+                    __syncthreads();
+                    const uint32_t thresh_pool = (k_pb0 << 10) | s_sel_bin;
+
+                    for (uint32_t i = tid; i < n_ties; i += 256) {
+                        const uint32_t key = load_tk(i);
+                        if (key == exact_thresh) {
+                            const uint32_t pu = (uint32_t) __hip_atomic_load(&tie_pools_b[i], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                            if (pu <= thresh_pool) {
+                                rdna3_emit_pool_cells((int64_t) pu, blocks, n_blk, sb0, sb1, n_kv, kv_rows_b, &g_emit_cnt[b], MAX_ACTIVE);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Degenerate fallback (n_ties > MAX_TIES, e.g. >4096 pools with identical top-12 bits such as 0.0f)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s_h[tid + j * 256] = 0u;
+            __syncthreads();
+            for (int64_t p = tid; p < n_pool; p += 256) {
+                const float sv = score_row[p * ss0];
+                if (sv > -INFINITY) {
+                    const uint32_t key = rdna3_float_to_desc_key(sv);
+                    if ((key >> 20) == thresh_bin) {
+                        atomicAdd(&s_h[(key >> 10) & 0x3FFu], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+            uint32_t b0 = 0u, rem0 = 0u, tot0 = 0u; bool found0 = false;
+            rdna3_scan256_find_kth(s_h, 4, rem_ties, tid, s_warp, b0, rem0, found0, tot0);
+            if (found0) { s_sel_bin = b0; s_sel_rem = rem0; }
+            __syncthreads();
+            const uint32_t k_b0  = s_sel_bin;
+            const uint32_t k_rem0 = s_sel_rem;
+
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s_h[tid + j * 256] = 0u;
+            __syncthreads();
+            for (int64_t p = tid; p < n_pool; p += 256) {
+                const float sv = score_row[p * ss0];
+                if (sv > -INFINITY) {
+                    const uint32_t key = rdna3_float_to_desc_key(sv);
+                    if ((key >> 20) == thresh_bin && ((key >> 10) & 0x3FFu) == k_b0) {
+                        atomicAdd(&s_h[key & 0x3FFu], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+            uint32_t b1 = 0u, rem1 = 0u, tot1 = 0u; bool found1 = false;
+            rdna3_scan256_find_kth(s_h, 4, k_rem0, tid, s_warp, b1, rem1, found1, tot1);
+            if (found1) { s_sel_bin = b1; s_sel_rem = rem1; }
+            if (tid == 0) { s_ties_taken = 0u; }
+            __syncthreads();
+
+            const uint32_t exact_thresh = (thresh_bin << 20) | (k_b0 << 10) | s_sel_bin;
+            const uint32_t exact_rem    = s_sel_rem;
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+
+            for (int64_t base = 0; base < n_pool; base += 256) {
+                const int64_t p = base + tid;
+                bool is_lt = false;
+                bool is_eq = false;
+                if (p < n_pool) {
+                    const float sv = score_row[p * ss0];
+                    if (sv > -INFINITY) {
+                        const uint32_t key = rdna3_float_to_desc_key(sv);
+                        if ((key >> 20) == thresh_bin) {
+                            is_lt = (key < exact_thresh);
+                            is_eq = (key == exact_thresh);
+                        }
+                    }
+                }
+                const uint64_t mask_eq  = __ballot(is_eq);
+                const uint32_t w_cnt    = (uint32_t) __popcll(mask_eq);
+                const uint64_t lo_mask  = (lane == 0) ? 0ULL : ((1ULL << lane) - 1ULL);
+                const uint32_t lane_off = (uint32_t) __popcll(mask_eq & lo_mask);
+                if (lane == 0) {
+                    s_warp[warp] = w_cnt;
+                }
+                __syncthreads();
+                uint32_t warp_off = 0u, chunk_ties = 0u;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    if (w < warp) warp_off += s_warp[w];
+                    chunk_ties += s_warp[w];
+                }
+                const uint32_t tie_rank = s_ties_taken + warp_off + lane_off;
+                if (is_lt || (is_eq && tie_rank < exact_rem)) {
+                    rdna3_emit_pool_cells(p, blocks, n_blk, sb0, sb1, n_kv, kv_rows_b, &g_emit_cnt[b], MAX_ACTIVE);
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    s_ties_taken += chunk_ties;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Append valid tail/extra cells
+    for (int64_t i = tid; i < n_extra; i += 256) {
+        const int32_t c = extra[i * se0 + (int64_t) b * se1];
+        if (c >= 0 && c < n_kv) {
+            const uint32_t pos = __hip_atomic_fetch_add(&g_emit_cnt[b], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (pos < MAX_ACTIVE) {
+                kv_rows_b[pos] = c;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const uint32_t final_cnt = __hip_atomic_load(&g_emit_cnt[b], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        kv_count[b] = (int32_t) min(final_cnt, MAX_ACTIVE);
+        __hip_atomic_store(&g_done[b],     0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&g_emit_cnt[b], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&g_tie_cnt[b],  0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+}
+
+bool ggml_cuda_op_rdna3_indexer_topk_compact(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * top_k,
+        const ggml_tensor * dst) {
+    auto & sb = ctx.rdna3_qsa_sparse;
+    if (!sb.base) {
+        return false;
+    }
+    const ggml_tensor * mask   = dst->src[0];
+    const ggml_tensor * score  = dst->src[2];
+    const ggml_tensor * blocks = dst->src[3];
+    const ggml_tensor * extra  = dst->src[4];
+    if (!mask || !score || top_k->src[0] != score || score->type != GGML_TYPE_F32 ||
+        dst->ne[1] <= 0 || dst->ne[1] > sb.MAX_B || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    const int64_t n_kv    = mask->ne[0];
+    const int64_t n_pool  = score->ne[0];
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra  ? extra->ne[0]  : 0;
+    const int64_t B       = dst->ne[1];
+    if (n_top <= 0 || n_pool <= 0 || (blocks && blocks->ne[1] != n_pool) ||
+        n_top * n_blk + n_extra > sb.MAX_ACTIVE) {
+        return false;
+    }
+
+    const uint32_t G = (n_pool <= 4096) ? 8u : ((n_pool <= 8192) ? 16u : 32u);
+    const dim3 grid_dims(G, (uint32_t) B, 1);
+    const dim3 block_dims(256, 1, 1);
+
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+
+    rdna3_qsa_topk_hist_kernel<<<grid_dims, block_dims, 0, ctx.stream()>>>(
+        (const float *) score->data,
+        sb.hist, sb.block_done, sb.thresh_bin, sb.rem_ties,
+        n_pool, n_top,
+        score->nb[0] / sf, score->nb[1] / sf);
+
+    rdna3_qsa_topk_emit_kernel<<<grid_dims, block_dims, 0, ctx.stream()>>>(
+        (const float *) score->data,
+        blocks ? (const int32_t *) blocks->data : nullptr,
+        extra  ? (const int32_t *) extra->data  : nullptr,
+        sb.thresh_bin, sb.rem_ties,
+        sb.block_done, sb.emit_cnt, sb.tie_cnt,
+        sb.tie_keys, sb.tie_pools,
+        sb.kv_rows, sb.kv_count,
+        n_kv, n_pool, n_blk, n_extra,
+        score->nb[0] / sf, score->nb[1] / sf,
+        blocks ? blocks->nb[0] / si : 0, blocks ? blocks->nb[1] / si : 0,
+        extra  ? extra->nb[0]  / si : 0, extra  ? extra->nb[1]  / si : 0);
+
+    return true;
+}
 #endif

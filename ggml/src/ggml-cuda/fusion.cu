@@ -3,6 +3,7 @@
 #include "binbcast.cuh"
 #include "cpy-utils.cuh"
 #include "dsv4-hc.cuh"
+#include "fattn.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
 #include "gated_delta_net.cuh"
@@ -4137,6 +4138,12 @@ struct rdna3_deferred_fill_tkm_t {
 };
 static thread_local rdna3_deferred_fill_tkm_t rdna3_deferred_fill_tkm;
 
+struct rdna3_active_sparse_fa_t {
+    const ggml_cgraph * cg   = nullptr;
+    const ggml_tensor * fa_n = nullptr;
+};
+static thread_local rdna3_active_sparse_fa_t rdna3_active_sparse_fa;
+
 struct rdna3_deferred_v_fwht_t {
     const ggml_cgraph * cg    = nullptr;
     const ggml_tensor * sr_n  = nullptr;
@@ -5318,6 +5325,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // WS-18A: Consume compact kv_rows produced by WS-18B in RDNA3 GQA=8 Q5_0/Q4_0 Sparse Flash Attention
+    if (node->op == GGML_OP_FLASH_ATTN_EXT &&
+        rdna3_active_sparse_fa.cg == cgraph && rdna3_active_sparse_fa.fa_n == node) {
+        rdna3_active_sparse_fa.fa_n = nullptr;
+        if (ggml_cuda_flash_attn_ext_rdna3_qsa_gqa8(*cuda_ctx, node)) {
+            rdna3_fusion_hit("WS18A_qsa_sparse_fa_gqa8_q5_0_q4_0");
+            return -1;
+        }
+    }
+
     // Phase 4E-2: Fused Indexer TOP_K + [VIEW*] + TOP_K_MASK (GGML_RDNA3_FUSE_INDEXER_TOPK=1, eliminates k_argsort + copyBufferRectAligned)
     if (node->op == GGML_OP_TOP_K) {
         int j2 = i + 1;
@@ -5343,6 +5360,75 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     if (use_const_m) {
                         rdna3_deferred_fill_tkm.tkm_n = nullptr;
                     }
+
+                    // WS-18B + WS-18A: If tkm_n is consumed solely by a long-context (>2048) QSA Q5_0/Q4_0 GQA=8
+                    // FLASH_ATTN_EXT with constant 0.0f keep mask (no bias/softcap/sinks), emit compact kv_rows
+                    // directly into rdna3_qsa_sparse and skip the 960 KB dense -INF mask fill completely.
+                    static const bool en_sparse_topk = []() {
+                        const char * s = std::getenv("GGML_RDNA3_SPARSE_TOPK_COMPACT");
+                        return !s || s[0] != '0';
+                    }();
+                    static const bool en_sparse_fa = []() {
+                        const char * s = std::getenv("GGML_RDNA3_SPARSE_FA_GQA8");
+                        return !s || s[0] != '0';
+                    }();
+                    if (en_sparse_topk && en_sparse_fa && use_const_m && const_m_val == 0.0f &&
+                        cuda_ctx->rdna3_qsa_sparse.base != nullptr &&
+                        ggml_node_get_use_count(cgraph, j2) == 1 &&
+                        (tkm_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        tkm_n->ne[1] >= 1 && tkm_n->ne[1] <= ggml_backend_cuda_context::rdna3_qsa_sparse_buf::MAX_B &&
+                        tkm_n->ne[2] == 1 && tkm_n->ne[3] == 1) {
+                        const ggml_tensor * matched_fa = nullptr;
+                        const int max_k = std::min(cgraph->n_nodes - 1, j2 + 128);
+                        for (int k = j2 + 1; k <= max_k; ++k) {
+                            const ggml_tensor * kn = cgraph->nodes[k];
+                            if (kn->op == GGML_OP_TOP_K_MASK) {
+                                break;
+                            }
+                            if (kn->op == GGML_OP_FLASH_ATTN_EXT) {
+                                const ggml_tensor * m = kn->src[3];
+                                bool chain_ok = (m != nullptr);
+                                while (chain_ok && m != tkm_n &&
+                                       (m->op == GGML_OP_RESHAPE || m->op == GGML_OP_VIEW) && m->view_offs == 0) {
+                                    if ((m->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                    m = m->src[0];
+                                }
+                                if (chain_ok && m == tkm_n) {
+                                    const ggml_tensor * Q = kn->src[0];
+                                    const ggml_tensor * K = kn->src[1];
+                                    const ggml_tensor * V = kn->src[2];
+                                    float max_bias = 0.0f, logit_softcap = 0.0f;
+                                    memcpy(&max_bias,      (const float *) kn->op_params + 1, sizeof(float));
+                                    memcpy(&logit_softcap, (const float *) kn->op_params + 2, sizeof(float));
+                                    if (Q && K && V && kn->type == GGML_TYPE_F32 &&
+                                        Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_Q5_0 && V->type == GGML_TYPE_Q4_0 &&
+                                        Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 &&
+                                        K->ne[1] > 2048 && K->ne[1] == tkm_n->ne[0] &&
+                                        Q->ne[1] == tkm_n->ne[1] &&
+                                        K->ne[2] > 0 && Q->ne[2] == K->ne[2] * 8 && V->ne[2] == K->ne[2] &&
+                                        Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
+                                        kn->src[4] == nullptr && kn->src[5] == nullptr &&
+                                        max_bias == 0.0f && logit_softcap == 0.0f &&
+                                        ggml_is_contiguous(kn) && Q->nb[0] == sizeof(float) &&
+                                        (Q->nb[1] % 16) == 0 && (Q->nb[2] % 16) == 0) {
+                                        matched_fa = kn;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if (matched_fa != nullptr) {
+                            if (ggml_cuda_op_rdna3_indexer_topk_compact(*cuda_ctx, node, tkm_n)) {
+                                rdna3_active_sparse_fa = { cgraph, matched_fa };
+                                rdna3_fusion_hit("WS18B_qsa_topk_compact");
+                                return j2 - i;
+                            }
+                        }
+                    }
+
                     if (ggml_cuda_op_rdna3_indexer_topk_mask(*cuda_ctx, node, tkm_n, use_const_m, const_m_val)) {
                         rdna3_fusion_hit(use_const_m ? "WS4b2_indexer_topk_mask_const_keep" : "4E2_indexer_topk_mask");
                         return j2 - i;

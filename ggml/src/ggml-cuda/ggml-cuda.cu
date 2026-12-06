@@ -1039,6 +1039,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
 #ifdef GGML_USE_HIP
     rdna3_cache.destroy();
+    rdna3_qsa_sparse.destroy();
 #endif
 }
 
@@ -4148,6 +4149,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (act_cache_env && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3) {
             cuda_ctx->rdna3_cache.ensure_allocated(cuda_ctx->device);
         }
+        if (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            cuda_ctx->rdna3_qsa_sparse.ensure_allocated(cuda_ctx->device);
+        }
     }
 #endif
     if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
@@ -4278,6 +4282,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }();
         if (act_cache_env && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3) {
             cuda_ctx->rdna3_cache.ensure_allocated(cuda_ctx->device);
+        }
+        if (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+            cuda_ctx->rdna3_qsa_sparse.ensure_allocated(cuda_ctx->device);
         }
     }
 #endif

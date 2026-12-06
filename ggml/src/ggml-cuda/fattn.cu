@@ -3,6 +3,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-qsa-gqa8.cuh"
 #include "fattn.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -954,3 +955,85 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
+
+#ifdef GGML_USE_HIP
+bool ggml_cuda_flash_attn_ext_rdna3_qsa_gqa8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    auto & sb = ctx.rdna3_qsa_sparse;
+    if (!sb.base) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (!Q || !K || !V || dst->type != GGML_TYPE_F32 ||
+        Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_Q5_0 || V->type != GGML_TYPE_Q4_0 ||
+        Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 ||
+        Q->ne[1] <= 0 || Q->ne[1] > sb.MAX_B ||
+        K->ne[2] <= 0 || Q->ne[2] != K->ne[2] * 8 || V->ne[2] != K->ne[2] ||
+        Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 ||
+        dst->src[4] != nullptr || dst->src[5] != nullptr ||
+        !ggml_is_contiguous(dst) || Q->nb[0] != sizeof(float) ||
+        (Q->nb[1] % 16) != 0 || (Q->nb[2] % 16) != 0) {
+        return false;
+    }
+
+    float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const int32_t B    = (int32_t) Q->ne[1];
+    const int32_t H_q  = (int32_t) Q->ne[2];
+    const int32_t H_kv = (int32_t) K->ne[2];
+
+    const int32_t max_sk_buf = sb.MAX_SLICES / (B * H_q);
+    if (max_sk_buf <= 0) {
+        return false;
+    }
+    int32_t split_k = std::min<int32_t>(32, max_sk_buf);
+    if (B == 4 && H_kv == 2 && split_k > 16) {
+        split_k = 16; // 128 WGs across 84 CUs
+    }
+
+    const int64_t s01 = Q->nb[1] / sizeof(float);
+    const int64_t s02 = Q->nb[2] / sizeof(float);
+    const int64_t s11 = K->nb[1];
+    const int64_t s12 = K->nb[2];
+    const int64_t s21 = V->nb[1];
+    const int64_t s22 = V->nb[2];
+
+    const dim3 grid_fa((uint32_t) split_k, (uint32_t) H_kv, (uint32_t) B);
+    const dim3 block_fa(32, 8, 1);
+
+    float * out_ptr = (split_k == 1) ? (float *) dst->data : sb.vkq_parts;
+    rdna3_flash_attn_qsa_gqa8_q5_0_q4_0<<<grid_fa, block_fa, 0, ctx.stream()>>>(
+        (const float *) Q->data,
+        (const char *)  K->data,
+        (const char *)  V->data,
+        sb.kv_rows,
+        sb.kv_count,
+        out_ptr,
+        sb.vkq_meta,
+        scale,
+        H_q,
+        split_k,
+        s01, s02,
+        s11, s12,
+        s21, s22);
+
+    if (split_k > 1) {
+        const dim3 grid_comb((uint32_t) B, (uint32_t) H_q, 1);
+        const dim3 block_comb(256, 1, 1);
+        rdna3_qsa_combine_256<<<grid_comb, block_comb, 0, ctx.stream()>>>(
+            sb.vkq_parts,
+            sb.vkq_meta,
+            (float *) dst->data,
+            split_k);
+    }
+
+    return true;
+}
+#endif

@@ -1646,6 +1646,88 @@ struct ggml_backend_cuda_context {
     };
 
     rdna3_act_cache rdna3_cache;
+
+    // WS-18B + WS-18A: Persistent compact QSA sparse Top-K + split-K FA scratch (HIP-graph capture-safe, ~1.5 MiB)
+    struct rdna3_qsa_sparse_buf {
+        static constexpr int MAX_B       = 8;
+        static constexpr int MAX_ACTIVE  = 2064; // 512*4 + 8 tail + align
+        static constexpr int HIST_BINS   = 4096; // 12-bit top-of-key histogram
+        static constexpr int MAX_TIES    = 4096;
+        static constexpr int MAX_SLICES  = 1024; // B * H_q * split_k <= 1024 (e.g. 4 * 16 * 16 = 1024)
+        static constexpr int HEAD_DIM    = 256;
+
+        char     * base       = nullptr;
+        int32_t  * kv_rows    = nullptr; // [MAX_B][MAX_ACTIVE]
+        int32_t  * kv_count   = nullptr; // [MAX_B]
+        uint32_t * hist       = nullptr; // [MAX_B][HIST_BINS] (zero-initialized & self-zeroed)
+        uint32_t * thresh_bin = nullptr; // [MAX_B]
+        uint32_t * rem_ties   = nullptr; // [MAX_B]
+        uint32_t * block_done = nullptr; // [MAX_B] (zero-initialized & self-zeroed)
+        uint32_t * emit_cnt   = nullptr; // [MAX_B] (zero-initialized & self-zeroed)
+        uint32_t * tie_cnt    = nullptr; // [MAX_B] (zero-initialized & self-zeroed)
+        uint32_t * tie_keys   = nullptr; // [MAX_B][MAX_TIES]
+        int32_t  * tie_pools  = nullptr; // [MAX_B][MAX_TIES]
+        float    * vkq_parts  = nullptr; // [MAX_SLICES * HEAD_DIM]
+        float2   * vkq_meta   = nullptr; // [MAX_SLICES]
+
+        void ensure_allocated(int dev) {
+            if (base) {
+                return;
+            }
+            auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+            size_t off = 0;
+            const size_t off_kv_rows    = off; off += align256(size_t(MAX_B) * MAX_ACTIVE * sizeof(int32_t));
+            const size_t off_kv_count   = off; off += align256(size_t(MAX_B) * sizeof(int32_t));
+            const size_t off_hist       = off; off += align256(size_t(MAX_B) * HIST_BINS * sizeof(uint32_t));
+            const size_t off_thresh_bin = off; off += align256(size_t(MAX_B) * sizeof(uint32_t));
+            const size_t off_rem_ties   = off; off += align256(size_t(MAX_B) * sizeof(uint32_t));
+            const size_t off_block_done = off; off += align256(size_t(MAX_B) * sizeof(uint32_t));
+            const size_t off_emit_cnt   = off; off += align256(size_t(MAX_B) * sizeof(uint32_t));
+            const size_t off_tie_cnt    = off; off += align256(size_t(MAX_B) * sizeof(uint32_t));
+            const size_t off_tie_keys   = off; off += align256(size_t(MAX_B) * MAX_TIES * sizeof(uint32_t));
+            const size_t off_tie_pools  = off; off += align256(size_t(MAX_B) * MAX_TIES * sizeof(int32_t));
+            const size_t off_vkq_parts  = off; off += align256(size_t(MAX_SLICES) * HEAD_DIM * sizeof(float));
+            const size_t off_vkq_meta   = off; off += align256(size_t(MAX_SLICES) * sizeof(float2));
+
+            ggml_cuda_set_device(dev);
+            if (cudaMalloc(&base, off) != cudaSuccess) {
+                (void) cudaGetLastError();
+                base = nullptr;
+                return;
+            }
+            if (cudaMemset(base, 0, off) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFree(base);
+                base = nullptr;
+                return;
+            }
+            kv_rows    = reinterpret_cast<int32_t  *>(base + off_kv_rows);
+            kv_count   = reinterpret_cast<int32_t  *>(base + off_kv_count);
+            hist       = reinterpret_cast<uint32_t *>(base + off_hist);
+            thresh_bin = reinterpret_cast<uint32_t *>(base + off_thresh_bin);
+            rem_ties   = reinterpret_cast<uint32_t *>(base + off_rem_ties);
+            block_done = reinterpret_cast<uint32_t *>(base + off_block_done);
+            emit_cnt   = reinterpret_cast<uint32_t *>(base + off_emit_cnt);
+            tie_cnt    = reinterpret_cast<uint32_t *>(base + off_tie_cnt);
+            tie_keys   = reinterpret_cast<uint32_t *>(base + off_tie_keys);
+            tie_pools  = reinterpret_cast<int32_t  *>(base + off_tie_pools);
+            vkq_parts  = reinterpret_cast<float    *>(base + off_vkq_parts);
+            vkq_meta   = reinterpret_cast<float2   *>(base + off_vkq_meta);
+        }
+
+        void destroy() {
+            if (base) {
+                (void) cudaFree(base);
+                base = nullptr;
+                kv_rows = nullptr; kv_count = nullptr; hist = nullptr;
+                thresh_bin = nullptr; rem_ties = nullptr; block_done = nullptr;
+                emit_cnt = nullptr; tie_cnt = nullptr; tie_keys = nullptr;
+                tie_pools = nullptr; vkq_parts = nullptr; vkq_meta = nullptr;
+            }
+        }
+    };
+
+    rdna3_qsa_sparse_buf rdna3_qsa_sparse;
 #endif
 };
 
