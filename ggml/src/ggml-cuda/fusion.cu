@@ -3702,8 +3702,8 @@ static int ggml_cuda_try_fuse_dflash2_selector_tail(ggml_backend_cuda_context * 
     rdna3_fusion_hit("4A_dflash2_post_topk_pack");
     return last - i;
 }
-// Phase 4C-2b: Fused Shared-Expert Gate (MUL_MAT + SIGMOID + MUL + ADD) + DSV4_HC_POST (VIEW + SIGMOID + SCALE + HC_POST)
-// Eliminates rdna3_shgate_sigmoid_mul_add_f32 + ffn_out roundtrip (40 launches/step across 40 FFN layers).
+// Phase 4C-2b (+ WS-4c2): Fused Shared-Expert Gate [+ MoE Weighted Reduction] + DSV4_HC_POST
+template <bool fuse_moe_red = false>
 static __global__ __launch_bounds__(256, 4) void rdna3_shgate_dsv4_hc_post_f32(
         const float * __restrict__ w,
         const float * __restrict__ x,
@@ -3722,7 +3722,10 @@ static __global__ __launch_bounds__(256, 4) void rdna3_shgate_dsv4_hc_post_f32(
         const int64_t post_s1,
         const int64_t dst_s1_4,
         const int64_t dst_s2_4,
-        const float   gate_scale_out) {
+        const float   gate_scale_out,
+        const float4 * __restrict__ moe_experts = nullptr,
+        const float  * __restrict__ moe_weights = nullptr,
+        const int                   n_expert_used = 0) {
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
     const float4 * w4 = reinterpret_cast<const float4 *>(w);
@@ -3774,7 +3777,24 @@ static __global__ __launch_bounds__(256, 4) void rdna3_shgate_dsv4_hc_post_f32(
 
     for (int64_t j = tid; j < ne00_4; j += 256) {
         const float4 sv = s4[j];
-        const float4 mv = m4[j];
+        float4 mv;
+        if constexpr (fuse_moe_red) {
+            const int64_t first_row = (int64_t) tok * n_expert_used;
+            const float   w0        = moe_weights[first_row];
+            const float4  e0        = moe_experts[first_row * ne00_4 + j];
+            mv = make_float4(e0.x * w0, e0.y * w0, e0.z * w0, e0.w * w0);
+            for (int e = 1; e < n_expert_used; ++e) {
+                const int64_t row = first_row + e;
+                const float   we  = moe_weights[row];
+                const float4  ee  = moe_experts[row * ne00_4 + j];
+                mv.x += ee.x * we;
+                mv.y += ee.y * we;
+                mv.z += ee.z * we;
+                mv.w += ee.w * we;
+            }
+        } else {
+            mv = m4[j];
+        }
         const float x0 = __fadd_rn(mv.x, __fmul_rn(sv.x, g));
         const float x1 = __fadd_rn(mv.y, __fmul_rn(sv.y, g));
         const float x2 = __fadd_rn(mv.z, __fmul_rn(sv.z, g));
@@ -3873,7 +3893,8 @@ static __global__ __launch_bounds__(512) void rdna3_hc_post_rms_norm_mul_q8_2048
     }
 }
 
-// Phase 4D-3b: Fused Shared-Expert Gate + DSV4_HC_POST (FFN->Attn) + HC RMSNorm(2048)*w + Q8_1 cache (35 launches/step eliminated)
+// Phase 4D-3b (+ WS-4c2): Fused Shared-Expert Gate [+ MoE Weighted Reduction] + DSV4_HC_POST (FFN->Attn) + HC RMSNorm(2048)*w + Q8_1 cache
+template <bool fuse_moe_red = false>
 static __global__ __launch_bounds__(512) void rdna3_shgate_hc_post_rms_norm_mul_q8_2048(
         const float  * __restrict__ w_sh,
         const float  * __restrict__ x_sh,
@@ -3896,7 +3917,10 @@ static __global__ __launch_bounds__(512) void rdna3_shgate_hc_post_rms_norm_mul_
         const int64_t pdst_s2_4,
         const int     mul_nrows,
         const float   gate_scale_out,
-        const float   eps) {
+        const float   eps,
+        const float4 * __restrict__ moe_experts = nullptr,
+        const float  * __restrict__ moe_weights = nullptr,
+        const int                   n_expert_used = 0) {
     const int tid       = threadIdx.x; // 0..511
     const int lane      = tid & 31;
     const int wave      = tid >> 5;
@@ -3945,7 +3969,24 @@ static __global__ __launch_bounds__(512) void rdna3_shgate_hc_post_rms_norm_mul_
     const float p  = gate_scale_out * (1.0f / (1.0f + expf(-pv)));
 
     const float4 sv = reinterpret_cast<const float4 *>(shexp + (int64_t) tok * shexp_nb1_f32)[tid];
-    const float4 mv = reinterpret_cast<const float4 *>(moe   + (int64_t) tok * moe_nb1_f32)[tid];
+    float4 mv;
+    if constexpr (fuse_moe_red) {
+        const int64_t first_row = (int64_t) tok * n_expert_used;
+        const float   w0        = moe_weights[first_row];
+        const float4  e0        = moe_experts[first_row * 512 + tid];
+        mv = make_float4(e0.x * w0, e0.y * w0, e0.z * w0, e0.w * w0);
+        for (int e = 1; e < n_expert_used; ++e) {
+            const int64_t row = first_row + e;
+            const float   we  = moe_weights[row];
+            const float4  ee  = moe_experts[row * 512 + tid];
+            mv.x += ee.x * we;
+            mv.y += ee.y * we;
+            mv.z += ee.z * we;
+            mv.w += ee.w * we;
+        }
+    } else {
+        mv = reinterpret_cast<const float4 *>(moe + (int64_t) tok * moe_nb1_f32)[tid];
+    }
     const float x0 = __fadd_rn(mv.x, __fmul_rn(sv.x, g));
     const float x1 = __fadd_rn(mv.y, __fmul_rn(sv.y, g));
     const float x2 = __fadd_rn(mv.z, __fmul_rn(sv.z, g));
@@ -3998,6 +4039,50 @@ static __global__ __launch_bounds__(512) void rdna3_shgate_hc_post_rms_norm_mul_
             q8_out[blk_idx].ds = make_half2(__float2half(d), __float2half(qsum));
         }
     }
+}
+#endif
+
+#ifdef GGML_USE_HIP
+struct rdna3_deferred_moe_red_t {
+    const ggml_cgraph * cg            = nullptr;
+    const ggml_tensor * moe_dst       = nullptr;
+    const ggml_tensor * experts       = nullptr;
+    const ggml_tensor * weights       = nullptr;
+    int                 n_expert_used = 0;
+};
+static thread_local rdna3_deferred_moe_red_t rdna3_deferred_moe_red;
+
+static int rdna3_find_shgate_for_moe_red(const ggml_cgraph * cgraph, int i, const ggml_cuda_moe_weighted_reduction_match & match) {
+    if (match.expert_scale != nullptr || !match.experts || !match.weights || !match.dst) {
+        return -1;
+    }
+    const int64_t n_tokens = match.experts->ne[2] * match.experts->ne[3];
+    if (match.experts->type != GGML_TYPE_F32 || match.weights->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(match.experts) || !ggml_is_contiguous(match.weights) ||
+        (match.experts->ne[0] % 4) != 0 || match.experts->ne[1] < 2 || match.experts->ne[1] > 8 ||
+        n_tokens < 1 || n_tokens > 8 ||
+        (match.dst->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ggml_node_get_use_count(cgraph, i + match.node_count - 1) != 1) {
+        return -1;
+    }
+    const int start_j = i + match.node_count;
+    const int max_j   = std::min(cgraph->n_nodes - 8, start_j + 16);
+    for (int j = start_j; j <= max_j; ++j) {
+        if (cgraph->nodes[j + 0]->op == GGML_OP_MUL_MAT &&
+            cgraph->nodes[j + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[j + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[j + 2]->op == GGML_OP_MUL &&
+            cgraph->nodes[j + 3]->op == GGML_OP_ADD &&
+            cgraph->nodes[j + 4]->op == GGML_OP_VIEW &&
+            cgraph->nodes[j + 5]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[j + 5]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[j + 6]->op == GGML_OP_SCALE &&
+            cgraph->nodes[j + 7]->op == GGML_OP_DSV4_HC_POST) {
+            const ggml_tensor * add_n = cgraph->nodes[j + 3];
+            if (add_n->src[0] == match.dst || add_n->src[1] == match.dst) {
+                return j;
+            }
+        }
+    }
+    return -1;
 }
 #endif
 
@@ -4078,6 +4163,105 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+#ifdef GGML_USE_HIP
+                static const bool en_moe_red_shgate = []() {
+                    const char * s = std::getenv("GGML_RDNA3_FUSE_MOE_RED_SHGATE");
+                    return !s || s[0] != '0';
+                }();
+                static const bool en_shexp_chk = []() {
+                    const char * s = std::getenv("GGML_RDNA3_FUSE_SHARED_EXPERT");
+                    return s && s[0] != '0';
+                }();
+                const int cc_mr = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                if (en_moe_red_shgate && en_shexp_chk && GGML_CUDA_CC_IS_RDNA3_0(cc_mr) &&
+                    (reinterpret_cast<uintptr_t>(match.experts->data) & 15) == 0) {
+                    const int j = rdna3_find_shgate_for_moe_red(cgraph, i, match);
+                    if (j >= 0) {
+                        const ggml_tensor * mm_n    = cgraph->nodes[j + 0];
+                        const ggml_tensor * sig1_n  = cgraph->nodes[j + 1];
+                        const ggml_tensor * mul_n   = cgraph->nodes[j + 2];
+                        const ggml_tensor * add_n   = cgraph->nodes[j + 3];
+                        const ggml_tensor * view_p  = cgraph->nodes[j + 4];
+                        const ggml_tensor * sig2_n  = cgraph->nodes[j + 5];
+                        const ggml_tensor * scale_p = cgraph->nodes[j + 6];
+                        const ggml_tensor * hc_post = cgraph->nodes[j + 7];
+                        const ggml_tensor * w       = mm_n->src[0];
+                        const ggml_tensor * x       = mm_n->src[1];
+                        const ggml_tensor * shexp   = (mul_n->src[0] == sig1_n) ? mul_n->src[1]
+                                                    : (mul_n->src[1] == sig1_n) ? mul_n->src[0] : nullptr;
+                        const ggml_tensor * resid   = hc_post->src[1];
+                        float scale_out = 1.0f, bias_out = 0.0f;
+                        memcpy(&scale_out, (const float *) scale_p->op_params + 0, sizeof(float));
+                        memcpy(&bias_out,  (const float *) scale_p->op_params + 1, sizeof(float));
+                        bool ok = w && x && shexp && resid && hc_post->src[3] == nullptr &&
+                            sig1_n->src[0] == mm_n && sig2_n->src[0] == view_p && scale_p->src[0] == sig2_n &&
+                            bias_out == 0.0f && hc_post->src[0] == add_n && hc_post->src[2] == scale_p &&
+                            w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+                            shexp->type == GGML_TYPE_F32 && resid->type == GGML_TYPE_F32 &&
+                            view_p->type == GGML_TYPE_F32 && hc_post->type == GGML_TYPE_F32 &&
+                            mm_n->ne[0] == 1 && mm_n->ne[1] == match.experts->ne[2] * match.experts->ne[3] &&
+                            mm_n->ne[2] == 1 && mm_n->ne[3] == 1 && w->ne[0] == match.experts->ne[0] &&
+                            w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) &&
+                            shexp->ne[0] == w->ne[0] && shexp->ne[1] == mm_n->ne[1] && shexp->ne[2] == 1 && shexp->ne[3] == 1 &&
+                            ggml_are_same_shape(shexp, match.dst) &&
+                            resid->ne[0] == w->ne[0] && resid->ne[1] == 4 && resid->ne[2] == mm_n->ne[1] && resid->ne[3] == 1 &&
+                            ggml_are_same_shape(resid, hc_post) && view_p->ne[0] == 4 && view_p->ne[1] == mm_n->ne[1] &&
+                            x->nb[0] == sizeof(float) && shexp->nb[0] == sizeof(float) &&
+                            resid->nb[0] == sizeof(float) && hc_post->nb[0] == sizeof(float) &&
+                            (reinterpret_cast<uintptr_t>(w->data) & 15) == 0 &&
+                            (reinterpret_cast<uintptr_t>(x->data) & 15) == 0 &&
+                            (reinterpret_cast<uintptr_t>(shexp->data) & 15) == 0 &&
+                            (reinterpret_cast<uintptr_t>(match.dst->data) & 15) == 0 &&
+                            (reinterpret_cast<uintptr_t>(resid->data) & 15) == 0 &&
+                            (reinterpret_cast<uintptr_t>(hc_post->data) & 15) == 0 &&
+                            (x->nb[1] & 15) == 0 && (shexp->nb[1] & 15) == 0 && (match.dst->nb[1] & 15) == 0 &&
+                            (resid->nb[1] & 15) == 0 && (resid->nb[2] & 15) == 0 &&
+                            (hc_post->nb[1] & 15) == 0 && (hc_post->nb[2] & 15) == 0 &&
+                            !ggml_cuda_tensors_overlap(hc_post, w) && !ggml_cuda_tensors_overlap(hc_post, x) &&
+                            !ggml_cuda_tensors_overlap(hc_post, shexp) && !ggml_cuda_tensors_overlap(hc_post, match.dst) &&
+                            !ggml_cuda_tensors_overlap(hc_post, view_p) &&
+                            !ggml_cuda_tensors_overlap(hc_post, match.experts) &&
+                            !ggml_cuda_tensors_overlap(hc_post, match.weights) &&
+                            (!ggml_cuda_tensors_overlap(hc_post, resid) ||
+                             (hc_post->data == resid->data && hc_post->nb[1] == resid->nb[1] && hc_post->nb[2] == resid->nb[2]));
+                        // Check internal-only use of j..j+6
+                        for (int k = 0; k < 8 && ok; ++k) {
+                            const ggml_tensor * nd = cgraph->nodes[j + k];
+                            if ((nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { ok = false; break; }
+                            if (k == 7) continue;
+                            if ((nd->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) { ok = false; break; }
+                            int sub_uses = 0;
+                            for (int jj = k + 1; jj < 8; ++jj) {
+                                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                    if (cgraph->nodes[j + jj]->src[s] == nd) sub_uses++;
+                                }
+                            }
+                            if (sub_uses != ggml_node_get_use_count(cgraph, j + k)) ok = false;
+                        }
+                        // Ensure no intermediate op between i+node_count and j overwrites experts or weights
+                        for (int k = i + match.node_count; k < j && ok; ++k) {
+                            if (ggml_cuda_tensors_overlap(cgraph->nodes[k], match.experts) ||
+                                ggml_cuda_tensors_overlap(cgraph->nodes[k], match.weights)) {
+                                ok = false;
+                            }
+                        }
+                        // If 4D-3b follows, ensure mul_norm does not overlap experts or weights
+                        if (ok && j + 9 < cgraph->n_nodes &&
+                            cgraph->nodes[j + 8]->op == GGML_OP_RMS_NORM &&
+                            cgraph->nodes[j + 9]->op == GGML_OP_MUL) {
+                            if (ggml_cuda_tensors_overlap(cgraph->nodes[j + 9], match.experts) ||
+                                ggml_cuda_tensors_overlap(cgraph->nodes[j + 9], match.weights)) {
+                                ok = false;
+                            }
+                        }
+                        if (ok) {
+                            rdna3_deferred_moe_red = { cgraph, match.dst, match.experts, match.weights, (int) match.experts->ne[1] };
+                            rdna3_fusion_hit("WS4c2_defer_moe_red_to_shgate");
+                            return match.node_count - 1;
+                        }
+                    }
+                }
+#endif
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
@@ -5035,6 +5219,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         !ggml_cuda_tensors_overlap(hc_post, moe) &&
                         !ggml_cuda_tensors_overlap(hc_post, view_p) &&
                         resid_safe) {
+                        const bool has_deferred_moe = (rdna3_deferred_moe_red.cg == cgraph && rdna3_deferred_moe_red.moe_dst == moe);
+                        const float4 * def_experts = has_deferred_moe ? static_cast<const float4 *>(rdna3_deferred_moe_red.experts->data) : nullptr;
+                        const float  * def_weights = has_deferred_moe ? static_cast<const float  *>(rdna3_deferred_moe_red.weights->data) : nullptr;
+                        const int      def_nexp    = has_deferred_moe ? rdna3_deferred_moe_red.n_expert_used : 0;
                         // Phase 4D-3b: Extend 4C-2b to absorb immediately following RMS_NORM + MUL(w_norm) + Q8_1 cache (35x/step)
                         static const bool en_hc_pre_mlp = []() {
                             const char * s = std::getenv("GGML_RDNA3_FUSE_HC_PRE_MLP");
@@ -5078,53 +5266,111 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                                         mul_n->data, ggml_nbytes(mul_n), 8192, mm_node->ne[1],
                                         size_t(8192) * sizeof(float), uint8_t(0), q8_bytes));
                                 }
-                                rdna3_shgate_hc_post_rms_norm_mul_q8_2048<<<dim3(4, int(mm_node->ne[1])), 512, 0, cuda_ctx->stream()>>>(
-                                    static_cast<const float *>(w->data),
-                                    static_cast<const float *>(x->data),
-                                    static_cast<const float *>(shexp->data),
-                                    static_cast<const float *>(moe->data),
-                                    static_cast<const float4 *>(resid->data),
-                                    static_cast<const float *>(view_p->data),
-                                    static_cast<const float4 *>(w_norm->data),
-                                    static_cast<float4 *>(hc_post->data),
-                                    static_cast<float4 *>(mul_n->data),
-                                    q8_ptr,
-                                    x->nb[1] / sizeof(float),
-                                    shexp->nb[1] / sizeof(float),
-                                    moe->nb[1] / sizeof(float),
-                                    resid->nb[1] / sizeof(float4),
-                                    resid->nb[2] / sizeof(float4),
-                                    view_p->nb[0] / sizeof(float),
-                                    view_p->nb[1] / sizeof(float),
-                                    hc_post->nb[1] / sizeof(float4),
-                                    hc_post->nb[2] / sizeof(float4),
-                                    int(w_norm->ne[1]),
-                                    scale_out,
-                                    eps);
-                                rdna3_fusion_hit("4D3b_shgate_hc_post_rms_norm_q8");
+                                if (has_deferred_moe) {
+                                    rdna3_deferred_moe_red.moe_dst = nullptr;
+                                    rdna3_shgate_hc_post_rms_norm_mul_q8_2048<true><<<dim3(4, int(mm_node->ne[1])), 512, 0, cuda_ctx->stream()>>>(
+                                        static_cast<const float *>(w->data),
+                                        static_cast<const float *>(x->data),
+                                        static_cast<const float *>(shexp->data),
+                                        static_cast<const float *>(moe->data),
+                                        static_cast<const float4 *>(resid->data),
+                                        static_cast<const float *>(view_p->data),
+                                        static_cast<const float4 *>(w_norm->data),
+                                        static_cast<float4 *>(hc_post->data),
+                                        static_cast<float4 *>(mul_n->data),
+                                        q8_ptr,
+                                        x->nb[1] / sizeof(float),
+                                        shexp->nb[1] / sizeof(float),
+                                        moe->nb[1] / sizeof(float),
+                                        resid->nb[1] / sizeof(float4),
+                                        resid->nb[2] / sizeof(float4),
+                                        view_p->nb[0] / sizeof(float),
+                                        view_p->nb[1] / sizeof(float),
+                                        hc_post->nb[1] / sizeof(float4),
+                                        hc_post->nb[2] / sizeof(float4),
+                                        int(w_norm->ne[1]),
+                                        scale_out,
+                                        eps,
+                                        def_experts,
+                                        def_weights,
+                                        def_nexp);
+                                    rdna3_fusion_hit("WS4c2_moe_red_shgate_hc_post_rms_norm_q8");
+                                } else {
+                                    rdna3_shgate_hc_post_rms_norm_mul_q8_2048<false><<<dim3(4, int(mm_node->ne[1])), 512, 0, cuda_ctx->stream()>>>(
+                                        static_cast<const float *>(w->data),
+                                        static_cast<const float *>(x->data),
+                                        static_cast<const float *>(shexp->data),
+                                        static_cast<const float *>(moe->data),
+                                        static_cast<const float4 *>(resid->data),
+                                        static_cast<const float *>(view_p->data),
+                                        static_cast<const float4 *>(w_norm->data),
+                                        static_cast<float4 *>(hc_post->data),
+                                        static_cast<float4 *>(mul_n->data),
+                                        q8_ptr,
+                                        x->nb[1] / sizeof(float),
+                                        shexp->nb[1] / sizeof(float),
+                                        moe->nb[1] / sizeof(float),
+                                        resid->nb[1] / sizeof(float4),
+                                        resid->nb[2] / sizeof(float4),
+                                        view_p->nb[0] / sizeof(float),
+                                        view_p->nb[1] / sizeof(float),
+                                        hc_post->nb[1] / sizeof(float4),
+                                        hc_post->nb[2] / sizeof(float4),
+                                        int(w_norm->ne[1]),
+                                        scale_out,
+                                        eps);
+                                    rdna3_fusion_hit("4D3b_shgate_hc_post_rms_norm_q8");
+                                }
                                 return 9;
                             }
                         }
                         cuda_ctx->rdna3_cache.invalidate_range(hc_post->data, ggml_nbytes(hc_post));
-                        rdna3_shgate_dsv4_hc_post_f32<<<dim3(int(mm_node->ne[1])), 256, 0, cuda_ctx->stream()>>>(
-                            static_cast<const float *>(w->data),
-                            static_cast<const float *>(x->data),
-                            static_cast<const float *>(shexp->data),
-                            static_cast<const float *>(moe->data),
-                            static_cast<const float *>(resid->data),
-                            static_cast<const float *>(view_p->data),
-                            static_cast<float *>(hc_post->data),
-                            w->ne[0] / 4,
-                            x->nb[1] / sizeof(float),
-                            shexp->nb[1] / sizeof(float),
-                            moe->nb[1] / sizeof(float),
-                            resid->nb[1] / sizeof(float4),
-                            resid->nb[2] / sizeof(float4),
-                            view_p->nb[0] / sizeof(float),
-                            view_p->nb[1] / sizeof(float),
-                            hc_post->nb[1] / sizeof(float4),
-                            hc_post->nb[2] / sizeof(float4),
-                            scale_out);
+                        if (has_deferred_moe) {
+                            rdna3_deferred_moe_red.moe_dst = nullptr;
+                            rdna3_shgate_dsv4_hc_post_f32<true><<<dim3(int(mm_node->ne[1])), 256, 0, cuda_ctx->stream()>>>(
+                                static_cast<const float *>(w->data),
+                                static_cast<const float *>(x->data),
+                                static_cast<const float *>(shexp->data),
+                                static_cast<const float *>(moe->data),
+                                static_cast<const float *>(resid->data),
+                                static_cast<const float *>(view_p->data),
+                                static_cast<float *>(hc_post->data),
+                                w->ne[0] / 4,
+                                x->nb[1] / sizeof(float),
+                                shexp->nb[1] / sizeof(float),
+                                moe->nb[1] / sizeof(float),
+                                resid->nb[1] / sizeof(float4),
+                                resid->nb[2] / sizeof(float4),
+                                view_p->nb[0] / sizeof(float),
+                                view_p->nb[1] / sizeof(float),
+                                hc_post->nb[1] / sizeof(float4),
+                                hc_post->nb[2] / sizeof(float4),
+                                scale_out,
+                                def_experts,
+                                def_weights,
+                                def_nexp);
+                            rdna3_fusion_hit("WS4c2_moe_red_shgate_hc_post");
+                        } else {
+                            rdna3_shgate_dsv4_hc_post_f32<false><<<dim3(int(mm_node->ne[1])), 256, 0, cuda_ctx->stream()>>>(
+                                static_cast<const float *>(w->data),
+                                static_cast<const float *>(x->data),
+                                static_cast<const float *>(shexp->data),
+                                static_cast<const float *>(moe->data),
+                                static_cast<const float *>(resid->data),
+                                static_cast<const float *>(view_p->data),
+                                static_cast<float *>(hc_post->data),
+                                w->ne[0] / 4,
+                                x->nb[1] / sizeof(float),
+                                shexp->nb[1] / sizeof(float),
+                                moe->nb[1] / sizeof(float),
+                                resid->nb[1] / sizeof(float4),
+                                resid->nb[2] / sizeof(float4),
+                                view_p->nb[0] / sizeof(float),
+                                view_p->nb[1] / sizeof(float),
+                                hc_post->nb[1] / sizeof(float4),
+                                hc_post->nb[2] / sizeof(float4),
+                                scale_out);
+                        }
                         rdna3_fusion_hit("4C2b_shgate_dsv4_hc_post");
                         return 7;
                     }
@@ -5797,6 +6043,30 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
+#ifdef GGML_USE_HIP
+            // WS-4c2: keep MoE experts & weights alive across shexp until shgate+hc_post (+rms_norm) finishes
+            static const bool en_moe_red_shgate_opt = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_MOE_RED_SHGATE");
+                return !s || s[0] != '0';
+            }();
+            static const bool en_shexp_opt = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_SHARED_EXPERT");
+                return s && s[0] != '0';
+            }();
+            if (en_moe_red_shgate_opt && en_shexp_opt) {
+                const int j = rdna3_find_shgate_for_moe_red(cgraph, i, match);
+                if (j >= 0) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), cgraph->nodes[j + 7]);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), cgraph->nodes[j + 7]);
+                    if (j + 9 < cgraph->n_nodes &&
+                        cgraph->nodes[j + 8]->op == GGML_OP_RMS_NORM &&
+                        cgraph->nodes[j + 9]->op == GGML_OP_MUL) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), cgraph->nodes[j + 9]);
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), cgraph->nodes[j + 9]);
+                    }
+                }
+            }
+#endif
             i += match.node_count - 1;
         }
 
