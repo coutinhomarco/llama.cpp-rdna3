@@ -4113,6 +4113,71 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // WS-4c1: Fused MoE Router GEMV ([2048, 256] F32) + topk_moe<256> (-40 launches/step)
+#ifdef GGML_USE_HIP
+    if (node->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes &&
+        node->type == GGML_TYPE_F32 && node->ne[0] == 256 && node->ne[1] >= 1 && node->ne[1] <= 4 &&
+        node->ne[2] == 1 && node->ne[3] == 1 &&
+        node->src[0] && node->src[1] &&
+        node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+        node->src[0]->ne[0] == 2048 && node->src[0]->ne[1] == 256 &&
+        (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i) == 1 &&
+        (cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX || cgraph->nodes[i + 1]->op == GGML_OP_UNARY) &&
+        cgraph->nodes[i + 1]->src[0] == node) {
+        static const bool fuse_router_topk = []() {
+            const char * s = std::getenv("GGML_RDNA3_FUSE_MOE_ROUTER_TOPK");
+            return !s || s[0] != '0';
+        }();
+        if (fuse_router_topk) {
+            ggml_cuda_topk_moe_args args;
+            if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
+                !args.delayed_softmax && !args.prob_bias && args.n_groups == 0) {
+                std::vector<ggml_op> ops;
+                ops.reserve(13);
+                if (args.sigmoid) {
+                    ops.insert(ops.end(), { GGML_OP_UNARY });
+                } else if (args.sqrt_softplus) {
+                    ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+                } else {
+                    ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+                }
+                ops.push_back(GGML_OP_RESHAPE);
+                ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+                int out_nodes[2];
+                out_nodes[0] = (i + 1) + (int) ops.size() - 2;
+                ggml_tensor * ids = cgraph->nodes[out_nodes[0]];
+                const ggml_tensor * denom = nullptr;
+                const ggml_tensor * scale = nullptr;
+                if (args.norm) {
+                    ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP,
+                                            GGML_OP_DIV, GGML_OP_RESHAPE });
+                    denom = cgraph->nodes[(i + 1) + (int) ops.size() - 3];
+                }
+                if (args.scale) {
+                    ops.insert(ops.end(), { GGML_OP_SCALE });
+                    scale = cgraph->nodes[(i + 1) + (int) ops.size() - 1];
+                }
+                out_nodes[1] = (i + 1) + (int) ops.size() - 1;
+                ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
+                const ggml_tensor * router_w = node->src[0];
+                const ggml_tensor * router_x = node->src[1];
+                const ggml_tensor * gating   = cgraph->nodes[i + 1];
+                if (ggml_can_fuse_subgraph(cgraph, i + 1, ops.size(), ops.data(), out_nodes, 2) &&
+                    ggml_cuda_should_use_topk_moe(gating, node, weights, ids) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, ops.size(), out_nodes, 2, /*is_topk_moe=*/true) &&
+                    !ggml_cuda_tensors_overlap(node, router_w)    && !ggml_cuda_tensors_overlap(node, router_x) &&
+                    !ggml_cuda_tensors_overlap(weights, router_w) && !ggml_cuda_tensors_overlap(weights, router_x) &&
+                    !ggml_cuda_tensors_overlap(ids, router_w)     && !ggml_cuda_tensors_overlap(ids, router_x)) {
+                    if (ggml_cuda_op_rdna3_moe_router_topk(*cuda_ctx, router_w, router_x, node, weights, ids, denom, scale, args)) {
+                        rdna3_fusion_hit("WS4c1_moe_router_topk_256");
+                        return (int) ops.size();
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     //topk-moe
     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
@@ -5735,6 +5800,37 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             i += match.node_count - 1;
         }
 
+#ifdef GGML_USE_HIP
+        // WS-4c1: keep router_x alive until topk_moe outputs finish, and pre-allocate atomic counter outside HIP graph capture
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes &&
+            cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+            cgraph->nodes[i]->ne[0] == 256 && cgraph->nodes[i]->ne[1] >= 1 && cgraph->nodes[i]->ne[1] <= 4 &&
+            cgraph->nodes[i]->src[0] && cgraph->nodes[i]->src[1] &&
+            cgraph->nodes[i]->src[0]->ne[0] == 2048 && cgraph->nodes[i]->src[0]->ne[1] == 256 &&
+            (cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX || cgraph->nodes[i + 1]->op == GGML_OP_UNARY) &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+            static const bool en_router_topk = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_MOE_ROUTER_TOPK");
+                return !s || s[0] != '0';
+            }();
+            if (en_router_topk) {
+                ggml_cuda_topk_moe_args r_args;
+                if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, r_args) &&
+                    !r_args.delayed_softmax && !r_args.prob_bias && r_args.n_groups == 0) {
+                    int n_ops = (r_args.sqrt_softplus ? 2 : 1) + 4 + (r_args.norm ? 5 : 0) + (r_args.scale ? 1 : 0);
+                    if (i + 1 + n_ops <= cgraph->n_nodes) {
+                        ggml_cuda_rdna3_moe_router_topk_init_counter(cuda_ctx->device);
+                        ggml_tensor * router_x = cgraph->nodes[i]->src[1];
+                        ggml_tensor * ids_n    = cgraph->nodes[i + 1 + (r_args.sqrt_softplus ? 2 : 1) + 2];
+                        ggml_tensor * wt_n     = cgraph->nodes[i + 1 + n_ops - 1];
+                        params->add_alloc_dep(params->user_data, router_x, ids_n);
+                        params->add_alloc_dep(params->user_data, router_x, wt_n);
+                        add_alloc_deps(i + 1, i + 1 + n_ops);
+                    }
+                }
+            }
+        }
+#endif
         if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
                 cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
             ggml_cuda_topk_moe_args args;
