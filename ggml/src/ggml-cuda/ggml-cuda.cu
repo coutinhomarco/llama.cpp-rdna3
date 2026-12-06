@@ -3219,7 +3219,7 @@ struct rdna3_h2d_staging_slot {
 
 struct rdna3_h2d_staging_ring {
     static constexpr int    N_SLOTS    = 4;
-    static constexpr size_t SLOT_BYTES = 512 * 1024;
+    static constexpr size_t SLOT_BYTES = 1024 * 1024;
     int device = -1;
     int cur    = 0;
     rdna3_h2d_staging_slot slots[N_SLOTS];
