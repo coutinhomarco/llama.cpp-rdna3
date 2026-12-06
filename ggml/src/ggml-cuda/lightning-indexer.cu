@@ -349,6 +349,44 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
     const int start_kv_block = blockIdx.x * K_VECS_PER_BLOCK;
     const int start_kv = start_kv_block + i_warp * K_VECS_PER_WARP;
 
+    // Phase 4F: Fast block-level skip when all K_VECS_PER_BLOCK pools are masked (-INFINITY) across all NQ queries
+    // Makes larger KV/kpool padding buckets (e.g. 1024 tokens / 256 pools) zero-cost on masked tail blocks.
+    __shared__ int s_any_live;
+    if (tid == 0) {
+        s_any_live = 0;
+    }
+    __syncthreads();
+    if (tid < K_VECS_PER_BLOCK) {
+        const int i_kv = start_kv_block + tid;
+        if (i_kv < n_kv) {
+            bool live = false;
+#pragma unroll
+            for (int b = 0; b < NQ; ++b) {
+                const half * m_base = (const half *) ((const char *) M + b * nbm1 + (i_stream % nem3) * nbm3);
+                if (__half2float(m_base[i_kv]) > -INFINITY) {
+                    live = true;
+                }
+            }
+            if (live) {
+                atomicOr(&s_any_live, 1);
+            }
+        }
+    }
+    __syncthreads();
+    if (s_any_live == 0) {
+        if (tid < K_VECS_PER_BLOCK) {
+            const int i_kv = start_kv_block + tid;
+            if (i_kv < n_kv) {
+#pragma unroll
+                for (int b = 0; b < NQ; ++b) {
+                    float * dst_base = (float *) ((char *) dst + b * nb1 + i_stream * nb3);
+                    dst_base[i_kv] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+
     // Load NQ queries (4 heads each) and weights into registers
     float4 q_reg[NQ][4];
     float  w_reg[NQ][4];

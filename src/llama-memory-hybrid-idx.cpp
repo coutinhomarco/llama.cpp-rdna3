@@ -363,7 +363,16 @@ namespace {
 
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+    static const uint32_t quantum = []() -> uint32_t {
+        const char * s = std::getenv("GGML_RDNA3_KV_PAD_STRIDE_FIX");
+        if (!s || s[0] == '0') {
+            return 64u;
+        }
+        int v = std::atoi(s);
+        uint32_t pad = (v >= 256 && (v % 256) == 0) ? (uint32_t) v : 512u;
+        return std::max<uint32_t>(64u, pad / 4u);
+    }();
+    return std::max<uint32_t>(quantum, GGML_PAD(n_pool + 1, quantum));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.

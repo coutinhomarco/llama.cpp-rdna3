@@ -4818,7 +4818,11 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
+            static const bool skip_dft_yield = []() {
+                const char * s = std::getenv("GGML_RDNA3_KV_PAD_STRIDE_FIX");
+                return s && s[0] != '0';
+            }();
+            auto run_dft_kv = [&]() {
 #ifdef SPEC_TIMING_TRACE
                 if (ggml_spec_trace_enabled()) {
                     ggml_spec_trace_logf("SRV_DFT_KV_BEG t=%lld\n", (long long) ggml_spec_trace_now_ns());
@@ -4830,7 +4834,12 @@ private:
                     ggml_spec_trace_logf("SRV_DFT_KV_END t=%lld\n", (long long) ggml_spec_trace_now_ns());
                 }
 #endif
-            });
+            };
+            if (skip_dft_yield && has_output) {
+                run_dft_kv();
+            } else {
+                queue_tasks.yield_to_queue(std::move(run_dft_kv));
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

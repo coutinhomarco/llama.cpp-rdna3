@@ -3674,6 +3674,21 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
             }
         }
     }
+    static const bool kv_pad_fix = []() {
+        const char * s = std::getenv("GGML_RDNA3_KV_PAD_STRIDE_FIX");
+        return s && s[0] != '0';
+    }();
+    if (kv_pad_fix) {
+        // Distinguish graphs whose output-row count or tail nodes differ (e.g. n_outputs=1 prefill tail vs n_outputs=4 verify)
+        for (int idx = std::max(0, cgraph->n_nodes - 64); idx < cgraph->n_nodes; ++idx) {
+            const ggml_tensor * t = cgraph->nodes[idx];
+            if (t && ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || idx >= cgraph->n_nodes - 8)) {
+                mix((uint64_t) t->op);
+                mix((uint64_t) t->ne[0]);
+                mix((uint64_t) t->ne[1]);
+            }
+        }
+    }
     return key;
 }
 
