@@ -170,14 +170,15 @@ static __global__ __launch_bounds__(512) void rdna3_indexer_topk_mask_kernel(
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
-        const bool vec) {
+        const bool vec,
+        const T const_mask_val = ggml_cuda_cast<T>(0.0f)) {
     const int64_t ir = blockIdx.x;
     const int64_t i1 = ir % ne1;
     const int64_t i2 = (ir / ne1) % ne2;
     const int64_t i3 = ir / (ne1 * ne2);
     const int tid    = threadIdx.x; // 0..511
 
-    const T     * mask_row  = mask  + (i1 % m1) * sm1 + (i2 % m2) * sm2 + (i3 % m3) * sm3;
+    const T     * mask_row  = mask ? (mask + (i1 % m1) * sm1 + (i2 % m2) * sm2 + (i3 % m3) * sm3) : nullptr;
     T           * dst_row   = dst   + i1 * sd1 + i2 * sd2 + i3 * sd3;
     const float * score_row = score + i1 * ss1 + i2 * ss2 + i3 * ss3;
 
@@ -205,21 +206,21 @@ static __global__ __launch_bounds__(512) void rdna3_indexer_topk_mask_kernel(
     for (int64_t i = tid; i < n_extra; i += 512) {
         const int32_t c = extra[i * se0 + i1 * se1 + i2 * se2 + i3 * se3];
         if (c >= 0 && c < n_kv) {
-            dst_row[c] = mask_row[c];
+            dst_row[c] = mask_row ? mask_row[c] : const_mask_val;
         }
     }
 
     auto scatter_pool = [&](int64_t p) {
         if (!blocks) {
             if (p < n_kv) {
-                dst_row[p] = mask_row[p];
+                dst_row[p] = mask_row ? mask_row[p] : const_mask_val;
             }
             return;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k * sb0 + p * sb1];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = mask_row ? mask_row[c] : const_mask_val;
             }
         }
     };
@@ -332,7 +333,9 @@ static __global__ __launch_bounds__(512) void rdna3_indexer_topk_mask_kernel(
 bool ggml_cuda_op_rdna3_indexer_topk_mask(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * top_k,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        bool use_const_mask,
+        float const_mask_val) {
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * score  = dst->src[2];
     const ggml_tensor * blocks = dst->src[3];
@@ -359,7 +362,7 @@ bool ggml_cuda_op_rdna3_indexer_topk_mask(
         const dim3 block_dims(512, 1, 1);
         const dim3 grid_dims((uint32_t) ggml_nrows(dst), 1, 1);
         rdna3_indexer_topk_mask_kernel<T><<<grid_dims, block_dims, 0, ctx.stream()>>>(
-            (const T *) mask->data, (const float *) score->data,
+            use_const_mask ? nullptr : (const T *) mask->data, (const float *) score->data,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
             (T *) dst->data,
@@ -372,7 +375,7 @@ bool ggml_cuda_op_rdna3_indexer_topk_mask(
             blocks ? blocks->nb[0] / si : 0, blocks ? blocks->nb[1] / si : 0,
             extra  ? extra->nb[0]  / si : 0, extra  ? extra->nb[1]  / si : 0,
             extra  ? extra->nb[2]  / si : 0, extra  ? extra->nb[3]  / si : 0,
-            vec);
+            vec, ggml_cuda_cast<T>(const_mask_val));
     };
     if (dst->type == GGML_TYPE_F16) {
         launch(half(0));

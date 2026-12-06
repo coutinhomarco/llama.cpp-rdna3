@@ -1,6 +1,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
+#include "cpy-utils.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
@@ -3457,9 +3458,86 @@ static int ggml_cuda_try_fuse_rms_norm_mul_rope_fwht256(ggml_backend_cuda_contex
         return 0;
     }
 
+    // WS-4b3: Extend 3C-2 (Kcur) to absorb immediately following [RESHAPE] + VIEW + SET_ROWS(Q5_0) (-10 launches/step)
+    static const bool en_k_set_rows = []() {
+        const char * s = std::getenv("GGML_RDNA3_FUSE_K_ROPE_FWHT_SET_ROWS");
+        return !s || s[0] != '0';
+    }();
+    if (en_k_set_rows &&
+        (mm_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 4) == 1) {
+        int k = i + 5;
+        const ggml_tensor * cur_t = mm_n;
+        bool ok_sr = true;
+        if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_RESHAPE &&
+            cgraph->nodes[k]->src[0] == cur_t &&
+            (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(cgraph, k) == 1) {
+            cur_t = cgraph->nodes[k++];
+        }
+        if (k + 1 < cgraph->n_nodes &&
+            cgraph->nodes[k]->op == GGML_OP_VIEW && cgraph->nodes[k]->src[0] == cur_t &&
+            cgraph->nodes[k]->view_offs == 0 &&
+            (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(cgraph, k) == 1 &&
+            cgraph->nodes[k + 1]->op == GGML_OP_SET_ROWS &&
+            cgraph->nodes[k + 1]->src[0] == cgraph->nodes[k]) {
+            ggml_tensor * sr_n = cgraph->nodes[k + 1];
+            if (sr_n->type == GGML_TYPE_Q5_0 && sr_n->src[1] && sr_n->src[1]->type == GGML_TYPE_I64 &&
+                !ggml_cuda_tensors_overlap(sr_n, x) && !ggml_cuda_tensors_overlap(sr_n, mul_src) &&
+                !ggml_cuda_tensors_overlap(sr_n, rope_n->src[1]) &&
+                !ggml_cuda_tensors_overlap(sr_n, sr_n->src[1])) {
+                if (ggml_cuda_op_rms_norm_mul_rope_fwht256_set_rows_fused(*cuda_ctx, norm_n, mul_n, rope_n, sr_n)) {
+                    rdna3_fusion_hit("WS4b3_k_rope_fwht256_set_rows_q5_0");
+                    return (k + 1) - i;
+                }
+            }
+        }
+        GGML_UNUSED(ok_sr);
+    }
+
     ggml_cuda_op_rms_norm_mul_rope_fwht256_fused(*cuda_ctx, norm_n, mul_n, rope_n, mm_n);
     rdna3_fusion_hit("3C2_rms_norm_mul_rope_fwht256");
     return 4;
+}
+
+// WS-4b4: Fused Vcur FWHT-64 + SET_ROWS(Q4_0) (-10 launches/step, 0-ULP match to fwht_cuda<64> + k_set_rows_quant)
+static __global__ __launch_bounds__(32) void rdna3_fwht64_set_rows_q4_0(
+        const float   * __restrict__ v_raw,
+        const int64_t * __restrict__ row_idxs,
+        block_q4_0    * __restrict__ kv_dst,
+        const int32_t n_blk64_per_tok,
+        const int64_t idx_s0,
+        const int64_t kv_s1_blk) {
+    const int32_t blk64 = blockIdx.x;
+    const int32_t tok   = blockIdx.y;
+    const int32_t lane  = threadIdx.x; // 0..31
+
+    const int64_t base = ((int64_t) tok * n_blk64_per_tok + blk64) * 64;
+    float reg0 = v_raw[base + lane] * 0.125f;
+    float reg1 = v_raw[base + 32 + lane] * 0.125f;
+
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+        const float v0 = ggml_cuda_shfl_xor(reg0, h, 32);
+        const float v1 = ggml_cuda_shfl_xor(reg1, h, 32);
+        reg0 = (lane & h) == 0 ? reg0 + v0 : v0 - reg0;
+        reg1 = (lane & h) == 0 ? reg1 + v1 : v1 - reg1;
+    }
+    const float a = reg0;
+    const float b = reg1;
+    reg0 = a + b;
+    reg1 = a - b;
+
+    __shared__ float s_buf[64];
+    s_buf[lane]      = reg0;
+    s_buf[32 + lane] = reg1;
+    __syncwarp();
+
+    if (lane < 2) {
+        const int64_t dst_row = row_idxs[(int64_t) tok * idx_s0];
+        block_q4_0 * dst_blk  = kv_dst + dst_row * kv_s1_blk + (int64_t) blk64 * 2 + lane;
+        quantize_f32_q4_0_block(s_buf + lane * 32, dst_blk);
+    }
 }
 
 // Phase 4A: Fused DFlash2 post-TopK selector lattice packer (replaces ~32 tail kernels with 1)
@@ -4051,6 +4129,20 @@ struct rdna3_deferred_moe_red_t {
     int                 n_expert_used = 0;
 };
 static thread_local rdna3_deferred_moe_red_t rdna3_deferred_moe_red;
+
+struct rdna3_deferred_fill_tkm_t {
+    const ggml_cgraph * cg    = nullptr;
+    const ggml_tensor * tkm_n = nullptr;
+    float               val   = 0.0f;
+};
+static thread_local rdna3_deferred_fill_tkm_t rdna3_deferred_fill_tkm;
+
+struct rdna3_deferred_v_fwht_t {
+    const ggml_cgraph * cg    = nullptr;
+    const ggml_tensor * sr_n  = nullptr;
+    const ggml_tensor * v_raw = nullptr;
+};
+static thread_local rdna3_deferred_v_fwht_t rdna3_deferred_v_fwht;
 
 static int rdna3_find_shgate_for_moe_red(const ggml_cgraph * cgraph, int i, const ggml_cuda_moe_weighted_reduction_match & match) {
     if (match.expert_scale != nullptr || !match.experts || !match.weights || !match.dst) {
@@ -4951,19 +5043,123 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
 
             // 4E-1c: FILL(weights) + LIGHTNING_INDEXER -> 1 kernel (-10 launches/step)
-            if (node->op == GGML_OP_FILL && i + 1 < cgraph->n_nodes &&
-                cgraph->nodes[i + 1]->op == GGML_OP_LIGHTNING_INDEXER) {
-                ggml_tensor * li_n = cgraph->nodes[i + 1];
-                if (li_n->src[2] == node &&
-                    ggml_node_get_use_count(cgraph, i) == 1 &&
-                    (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
-                    float fill_val = 0.0f;
-                    memcpy(&fill_val, node->op_params, sizeof(float));
-                    if (ggml_cuda_lightning_indexer_const_w(*cuda_ctx, li_n, fill_val)) {
+            if (node->op == GGML_OP_FILL &&
+                ggml_node_get_use_count(cgraph, i) == 1 &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                float fill_val = 0.0f;
+                memcpy(&fill_val, node->op_params, sizeof(float));
+                if (i + 1 < cgraph->n_nodes &&
+                    cgraph->nodes[i + 1]->op == GGML_OP_LIGHTNING_INDEXER &&
+                    cgraph->nodes[i + 1]->src[2] == node) {
+                    if (ggml_cuda_lightning_indexer_const_w(*cuda_ctx, cgraph->nodes[i + 1], fill_val)) {
                         rdna3_fusion_hit("4E1c_lightning_indexer_const_w");
                         return 1;
                     }
+                } else {
+                    // WS-4b2: Defer FILL(keep) -> 4E2_indexer_topk_mask (-10 launches/step)
+                    static const bool en_fill_tkm_defer = []() {
+                        const char * s = std::getenv("GGML_RDNA3_QSA_FILL_TKM_DEFER");
+                        return !s || s[0] != '0';
+                    }();
+                    static const bool en_idx_topk_chk = []() {
+                        const char * s = std::getenv("GGML_RDNA3_FUSE_INDEXER_TOPK");
+                        return s && s[0] != '0';
+                    }();
+                    if (en_fill_tkm_defer && en_idx_topk_chk) {
+                        const int max_j = std::min(cgraph->n_nodes - 2, i + 24);
+                        for (int j = i + 1; j <= max_j; ++j) {
+                            if (cgraph->nodes[j]->op == GGML_OP_TOP_K &&
+                                cgraph->nodes[j + 1]->op == GGML_OP_TOP_K_MASK &&
+                                cgraph->nodes[j + 1]->src[0] == node) {
+                                const ggml_tensor * tk_n  = cgraph->nodes[j];
+                                const ggml_tensor * tkm_n = cgraph->nodes[j + 1];
+                                const ggml_tensor * score = tkm_n->src[2];
+                                const ggml_tensor * blocks = tkm_n->src[3];
+                                if (tkm_n->src[1] == tk_n && score && tk_n->src[0] == score &&
+                                    score->type == GGML_TYPE_F32 &&
+                                    (tkm_n->type == GGML_TYPE_F16 || tkm_n->type == GGML_TYPE_F32) &&
+                                    node->type == tkm_n->type &&
+                                    tk_n->ne[0] > 0 && score->ne[0] > 0 &&
+                                    (!blocks || blocks->ne[1] == score->ne[0]) &&
+                                    ggml_node_get_use_count(cgraph, j) == 1 &&
+                                    (tk_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                    !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[0]) &&
+                                    !ggml_cuda_tensors_overlap(tkm_n, score) &&
+                                    (!blocks || !ggml_cuda_tensors_overlap(tkm_n, blocks)) &&
+                                    (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
+                                    rdna3_deferred_fill_tkm = { cgraph, tkm_n, fill_val };
+                                    rdna3_fusion_hit("WS4b2_defer_fill_tkm");
+                                    return -1;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
+            }
+
+            // WS-4b4: Defer Vcur FWHT-64 -> SET_ROWS(Q4_0) (-10 launches/step)
+            if (node->op == GGML_OP_MUL_MAT && ggml_cuda_op_mul_mat_use_fwht(node) &&
+                node->ne[0] == 64 && node->type == GGML_TYPE_F32 &&
+                node->src[1] && node->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[1]) &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i) == 1) {
+                static const bool en_v_fwht_sr = []() {
+                    const char * s = std::getenv("GGML_RDNA3_FUSE_V_FWHT64_SET_ROWS");
+                    return !s || s[0] != '0';
+                }();
+                if (en_v_fwht_sr) {
+                    const ggml_tensor * v_raw = node->src[1];
+                    const int max_j = std::min(cgraph->n_nodes - 1, i + 24);
+                    for (int j = i + 1; j <= max_j; ++j) {
+                        const ggml_tensor * sr_n = cgraph->nodes[j];
+                        if (sr_n->op == GGML_OP_SET_ROWS && sr_n->type == GGML_TYPE_Q4_0 &&
+                            sr_n->src[0] && sr_n->src[0]->op == GGML_OP_VIEW && sr_n->src[0]->view_offs == 0 &&
+                            sr_n->src[1] && sr_n->src[1]->type == GGML_TYPE_I64 &&
+                            sr_n->ne[2] == 1 && sr_n->ne[3] == 1 && (sr_n->ne[0] % 64) == 0 &&
+                            sr_n->src[1]->ne[0] == sr_n->src[0]->ne[1] &&
+                            sr_n->src[1]->ne[1] == 1 && sr_n->src[1]->ne[2] == 1 &&
+                            (sr_n->nb[1] % sizeof(block_q4_0)) == 0 &&
+                            (sr_n->src[1]->nb[0] % sizeof(int64_t)) == 0 &&
+                            ggml_nelements(v_raw) == ggml_nelements(sr_n->src[0])) {
+                            const ggml_tensor * src_chain = sr_n->src[0]->src[0];
+                            if (src_chain && src_chain->op == GGML_OP_RESHAPE) {
+                                src_chain = src_chain->src[0];
+                            }
+                            if (src_chain == node) {
+                                bool safe = !ggml_cuda_tensors_overlap(sr_n, v_raw) &&
+                                            !ggml_cuda_tensors_overlap(sr_n, sr_n->src[1]);
+                                for (int k = i + 1; k < j && safe; ++k) {
+                                    if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k]) &&
+                                        ggml_cuda_tensors_overlap(cgraph->nodes[k], v_raw)) {
+                                        safe = false;
+                                    }
+                                }
+                                if (safe) {
+                                    rdna3_deferred_v_fwht = { cgraph, sr_n, v_raw };
+                                    rdna3_fusion_hit("WS4b4_defer_v_fwht64");
+                                    return -1;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (node->op == GGML_OP_SET_ROWS &&
+                rdna3_deferred_v_fwht.cg == cgraph && rdna3_deferred_v_fwht.sr_n == node) {
+                const ggml_tensor * v_raw = rdna3_deferred_v_fwht.v_raw;
+                rdna3_deferred_v_fwht.sr_n = nullptr;
+                const int32_t n_blk64 = (int32_t) (node->ne[0] / 64);
+                const int32_t n_tok   = (int32_t) node->src[0]->ne[1];
+                const int64_t idx_s0  = node->src[1]->nb[0] / sizeof(int64_t);
+                const int64_t kv_s1   = node->nb[1] / sizeof(block_q4_0);
+                rdna3_fwht64_set_rows_q4_0<<<dim3((uint32_t) n_blk64, (uint32_t) n_tok), 32, 0, cuda_ctx->stream()>>>(
+                    static_cast<const float *>(v_raw->data),
+                    static_cast<const int64_t *>(node->src[1]->data),
+                    static_cast<block_q4_0 *>(node->data),
+                    n_blk64, idx_s0, kv_s1);
+                rdna3_fusion_hit("WS4b4_v_fwht64_set_rows_q4_0");
+                return -1;
             }
 
             // 4E-1b: CONT(slice0) + (kpool-1)*[VIEW+ADD] + SCALE + RMS_NORM [+ MUL] + RESHAPE + ROPE + RESHAPE + [VIEW] + SET_ROWS (-70 launches/step)
@@ -5088,8 +5284,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[2]) &&
                 (!tkm_n->src[3] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[3])) &&
                 (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
-                if (ggml_cuda_op_rdna3_indexer_topk_mask(*cuda_ctx, node, tkm_n)) {
-                    rdna3_fusion_hit("4E2_indexer_topk_mask");
+                const bool use_const_m = (rdna3_deferred_fill_tkm.cg == cgraph && rdna3_deferred_fill_tkm.tkm_n == tkm_n);
+                const float const_m_val = use_const_m ? rdna3_deferred_fill_tkm.val : 0.0f;
+                if (use_const_m) {
+                    rdna3_deferred_fill_tkm.tkm_n = nullptr;
+                }
+                if (ggml_cuda_op_rdna3_indexer_topk_mask(*cuda_ctx, node, tkm_n, use_const_m, const_m_val)) {
+                    rdna3_fusion_hit(use_const_m ? "WS4b2_indexer_topk_mask_const_keep" : "4E2_indexer_topk_mask");
                     return 1;
                 }
             }
@@ -5807,13 +6008,44 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i + 2]->view_src, cgraph->nodes[i + 5]);
             }
         }
-        // Package 3C-2: keep RMS_NORM input alive until FWHT-256 MUL_MAT finishes
+        // Package 3C-2 (+ WS-4b3): keep RMS_NORM input alive until FWHT-256 MUL_MAT [+ SET_ROWS] finishes
         if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 4 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->op == GGML_OP_MUL && cgraph->nodes[i + 2]->op == GGML_OP_ROPE &&
             cgraph->nodes[i + 3]->op == GGML_OP_RESHAPE && cgraph->nodes[i + 4]->op == GGML_OP_MUL_MAT &&
             ggml_cuda_op_mul_mat_use_fwht(cgraph->nodes[i + 4])) {
             if (cgraph->nodes[i]->src[0]) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 4]);
+                int k = i + 5;
+                if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_RESHAPE) {
+                    ++k;
+                }
+                if (k + 1 < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_VIEW &&
+                    cgraph->nodes[k + 1]->op == GGML_OP_SET_ROWS) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[k + 1]);
+                }
+            }
+        }
+        // WS-4b4: keep Vcur raw input alive across Kcur ops until SET_ROWS(Q4_0) finishes
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && ggml_cuda_op_mul_mat_use_fwht(cgraph->nodes[i]) &&
+            cgraph->nodes[i]->ne[0] == 64 && cgraph->nodes[i]->src[1]) {
+            ggml_tensor * v_root = cgraph->nodes[i]->src[1];
+            while (v_root->view_src) {
+                v_root = v_root->view_src;
+            }
+            const int max_j = std::min(cgraph->n_nodes - 1, i + 24);
+            for (int j = i + 1; j <= max_j; ++j) {
+                ggml_tensor * sr_n = cgraph->nodes[j];
+                if (sr_n->op == GGML_OP_SET_ROWS && sr_n->type == GGML_TYPE_Q4_0 &&
+                    sr_n->src[0] && sr_n->src[0]->op == GGML_OP_VIEW) {
+                    const ggml_tensor * sc = sr_n->src[0]->src[0];
+                    if (sc && sc->op == GGML_OP_RESHAPE) {
+                        sc = sc->src[0];
+                    }
+                    if (sc == cgraph->nodes[i]) {
+                        params->add_alloc_dep(params->user_data, v_root, sr_n);
+                        break;
+                    }
+                }
             }
         }
         // Package 4C-2b: keep shgate+shexp+moe+hc_inject external inputs alive until DSV4_HC_POST finishes
