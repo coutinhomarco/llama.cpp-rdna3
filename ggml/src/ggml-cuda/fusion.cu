@@ -5112,30 +5112,36 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     if (en_fill_tkm_defer && en_idx_topk_chk) {
                         const int max_j = std::min(cgraph->n_nodes - 2, i + 24);
                         for (int j = i + 1; j <= max_j; ++j) {
-                            if (cgraph->nodes[j]->op == GGML_OP_TOP_K &&
-                                cgraph->nodes[j + 1]->op == GGML_OP_TOP_K_MASK &&
-                                cgraph->nodes[j + 1]->src[0] == node) {
-                                const ggml_tensor * tk_n  = cgraph->nodes[j];
-                                const ggml_tensor * tkm_n = cgraph->nodes[j + 1];
-                                const ggml_tensor * score = tkm_n->src[2];
-                                const ggml_tensor * blocks = tkm_n->src[3];
-                                if (tkm_n->src[1] == tk_n && score && tk_n->src[0] == score &&
-                                    score->type == GGML_TYPE_F32 &&
-                                    (tkm_n->type == GGML_TYPE_F16 || tkm_n->type == GGML_TYPE_F32) &&
-                                    node->type == tkm_n->type &&
-                                    tk_n->ne[0] > 0 && score->ne[0] > 0 &&
-                                    (!blocks || blocks->ne[1] == score->ne[0]) &&
-                                    ggml_node_get_use_count(cgraph, j) == 1 &&
-                                    (tk_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-                                    !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[0]) &&
-                                    !ggml_cuda_tensors_overlap(tkm_n, score) &&
-                                    (!blocks || !ggml_cuda_tensors_overlap(tkm_n, blocks)) &&
-                                    (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
-                                    rdna3_deferred_fill_tkm = { cgraph, tkm_n, fill_val };
-                                    rdna3_fusion_hit("WS4b2_defer_fill_tkm");
-                                    return -1;
+                            if (cgraph->nodes[j]->op == GGML_OP_TOP_K) {
+                                int j2 = j + 1;
+                                while (j2 < cgraph->n_nodes && cgraph->nodes[j2]->op == GGML_OP_VIEW) {
+                                    ++j2;
                                 }
-                                break;
+                                if (j2 < cgraph->n_nodes &&
+                                    cgraph->nodes[j2]->op == GGML_OP_TOP_K_MASK &&
+                                    cgraph->nodes[j2]->src[0] == node) {
+                                    const ggml_tensor * tk_n  = cgraph->nodes[j];
+                                    const ggml_tensor * tkm_n = cgraph->nodes[j2];
+                                    const ggml_tensor * score = tkm_n->src[2];
+                                    const ggml_tensor * blocks = tkm_n->src[3];
+                                    if (tkm_n->src[1] == tk_n && score && tk_n->src[0] == score &&
+                                        score->type == GGML_TYPE_F32 &&
+                                        (tkm_n->type == GGML_TYPE_F16 || tkm_n->type == GGML_TYPE_F32) &&
+                                        node->type == tkm_n->type &&
+                                        tk_n->ne[0] > 0 && score->ne[0] > 0 &&
+                                        (!blocks || blocks->ne[1] == score->ne[0]) &&
+                                        ggml_node_get_use_count(cgraph, j) == 1 &&
+                                        (tk_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[0]) &&
+                                        !ggml_cuda_tensors_overlap(tkm_n, score) &&
+                                        (!blocks || !ggml_cuda_tensors_overlap(tkm_n, blocks)) &&
+                                        (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
+                                        rdna3_deferred_fill_tkm = { cgraph, tkm_n, fill_val };
+                                        rdna3_fusion_hit("WS4b2_defer_fill_tkm");
+                                        return -1;
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
@@ -5312,30 +5318,35 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Phase 4E-2: Fused Indexer TOP_K + TOP_K_MASK (GGML_RDNA3_FUSE_INDEXER_TOPK=1, eliminates k_argsort + copyBufferRectAligned)
-    if (node->op == GGML_OP_TOP_K && i + 1 < cgraph->n_nodes &&
-        cgraph->nodes[i + 1]->op == GGML_OP_TOP_K_MASK) {
-        static const bool en_idx_topk = []() {
-            const char * s = std::getenv("GGML_RDNA3_FUSE_INDEXER_TOPK");
-            return s && s[0] != '0';
-        }();
-        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        if (en_idx_topk && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
-            ggml_tensor * tkm_n = cgraph->nodes[i + 1];
-            if (tkm_n->src[1] == node && tkm_n->src[2] == node->src[0] &&
-                ggml_node_get_use_count(cgraph, i) == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-                !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[0]) &&
-                !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[2]) &&
-                (!tkm_n->src[3] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[3])) &&
-                (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
-                const bool use_const_m = (rdna3_deferred_fill_tkm.cg == cgraph && rdna3_deferred_fill_tkm.tkm_n == tkm_n);
-                const float const_m_val = use_const_m ? rdna3_deferred_fill_tkm.val : 0.0f;
-                if (use_const_m) {
-                    rdna3_deferred_fill_tkm.tkm_n = nullptr;
-                }
-                if (ggml_cuda_op_rdna3_indexer_topk_mask(*cuda_ctx, node, tkm_n, use_const_m, const_m_val)) {
-                    rdna3_fusion_hit(use_const_m ? "WS4b2_indexer_topk_mask_const_keep" : "4E2_indexer_topk_mask");
-                    return 1;
+    // Phase 4E-2: Fused Indexer TOP_K + [VIEW*] + TOP_K_MASK (GGML_RDNA3_FUSE_INDEXER_TOPK=1, eliminates k_argsort + copyBufferRectAligned)
+    if (node->op == GGML_OP_TOP_K) {
+        int j2 = i + 1;
+        while (j2 < cgraph->n_nodes && cgraph->nodes[j2]->op == GGML_OP_VIEW) {
+            ++j2;
+        }
+        if (j2 < cgraph->n_nodes && cgraph->nodes[j2]->op == GGML_OP_TOP_K_MASK) {
+            static const bool en_idx_topk = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_INDEXER_TOPK");
+                return s && s[0] != '0';
+            }();
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (en_idx_topk && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+                ggml_tensor * tkm_n = cgraph->nodes[j2];
+                if (tkm_n->src[1] == node && tkm_n->src[2] == node->src[0] &&
+                    ggml_node_get_use_count(cgraph, i) == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[0]) &&
+                    !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[2]) &&
+                    (!tkm_n->src[3] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[3])) &&
+                    (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
+                    const bool use_const_m = (rdna3_deferred_fill_tkm.cg == cgraph && rdna3_deferred_fill_tkm.tkm_n == tkm_n);
+                    const float const_m_val = use_const_m ? rdna3_deferred_fill_tkm.val : 0.0f;
+                    if (use_const_m) {
+                        rdna3_deferred_fill_tkm.tkm_n = nullptr;
+                    }
+                    if (ggml_cuda_op_rdna3_indexer_topk_mask(*cuda_ctx, node, tkm_n, use_const_m, const_m_val)) {
+                        rdna3_fusion_hit(use_const_m ? "WS4b2_indexer_topk_mask_const_keep" : "4E2_indexer_topk_mask");
+                        return j2 - i;
+                    }
                 }
             }
         }

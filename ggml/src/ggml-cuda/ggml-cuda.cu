@@ -3324,7 +3324,17 @@ static bool ggml_backend_cuda_set_tensors_staged_async(
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const ggml_backend_buffer_type_t dev_buft = ggml_backend_cuda_buffer_type(cuda_ctx->device);
 
-    const size_t header_bytes = (n_tensors * sizeof(rdna3_d2d_copy_desc) + 15u) & ~size_t(15u);
+    constexpr size_t CHUNK_BYTES = 16384u;
+    size_t n_descs = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        n_descs += (sizes[i] + CHUNK_BYTES - 1u) / CHUNK_BYTES;
+    }
+    if (n_descs == 0 || n_descs > 256u) {
+        n_descs = n_tensors;
+    }
+    const bool split_chunks = (n_descs != n_tensors);
+
+    const size_t header_bytes = (n_descs * sizeof(rdna3_d2d_copy_desc) + 15u) & ~size_t(15u);
     size_t total_bytes = header_bytes;
     for (size_t i = 0; i < n_tensors; ++i) {
         ggml_backend_buffer_t buf = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
@@ -3354,11 +3364,23 @@ static bool ggml_backend_cuda_set_tensors_staged_async(
 
     auto * descs = reinterpret_cast<rdna3_d2d_copy_desc *>(slot.h_buf);
     size_t off = header_bytes;
+    size_t di  = 0;
     for (size_t i = 0; i < n_tensors; ++i) {
-        descs[i].dst     = reinterpret_cast<uint8_t *>(tensors[i]->data);
-        descs[i].src_off = (uint32_t) off;
-        descs[i].n_bytes = (uint32_t) sizes[i];
         memcpy(slot.h_buf + off, data[i], sizes[i]);
+        if (!split_chunks || sizes[i] <= CHUNK_BYTES) {
+            descs[di].dst     = reinterpret_cast<uint8_t *>(tensors[i]->data);
+            descs[di].src_off = (uint32_t) off;
+            descs[di].n_bytes = (uint32_t) sizes[i];
+            ++di;
+        } else {
+            for (size_t c = 0; c < sizes[i]; c += CHUNK_BYTES) {
+                const size_t len = std::min(CHUNK_BYTES, sizes[i] - c);
+                descs[di].dst     = reinterpret_cast<uint8_t *>(tensors[i]->data) + c;
+                descs[di].src_off = (uint32_t) (off + c);
+                descs[di].n_bytes = (uint32_t) len;
+                ++di;
+            }
+        }
         off += (sizes[i] + 15u) & ~size_t(15u);
     }
 
@@ -3376,10 +3398,10 @@ static bool ggml_backend_cuda_set_tensors_staged_async(
     cudaStream_t stream = cuda_ctx->stream();
     if (slot.h_dev_ptr != nullptr) {
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        rdna3_batched_d2d_copy<<<(uint32_t) n_tensors, 64, 0, stream>>>(slot.h_dev_ptr, (uint32_t) n_tensors);
+        rdna3_batched_d2d_copy<<<(uint32_t) di, 256, 0, stream>>>(slot.h_dev_ptr, (uint32_t) di);
     } else {
         CUDA_CHECK(cudaMemcpyAsync(slot.d_buf, slot.h_buf, total_bytes, cudaMemcpyHostToDevice, stream));
-        rdna3_batched_d2d_copy<<<(uint32_t) n_tensors, 64, 0, stream>>>(slot.d_buf, (uint32_t) n_tensors);
+        rdna3_batched_d2d_copy<<<(uint32_t) di, 256, 0, stream>>>(slot.d_buf, (uint32_t) di);
     }
     CUDA_CHECK(cudaEventRecord(slot.ev, stream));
     slot.used = true;

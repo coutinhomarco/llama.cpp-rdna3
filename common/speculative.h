@@ -83,6 +83,9 @@ struct common_speculative_draft_params {
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
+// returns false when no active speculative implementation reads draft_params.prompt (e.g. draft-dflash2)
+bool common_speculative_needs_prompt(const common_speculative * spec);
+
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 

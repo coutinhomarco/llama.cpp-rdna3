@@ -3549,6 +3549,19 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     return spec->dparams[seq_id];
 }
 
+bool common_speculative_needs_prompt(const common_speculative * spec) {
+    if (!spec) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
+            impl->type != COMMON_SPECULATIVE_TYPE_NONE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
     if (spec == nullptr) {
         return;

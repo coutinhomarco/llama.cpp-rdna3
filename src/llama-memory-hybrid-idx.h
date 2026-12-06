@@ -73,6 +73,9 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    void set_dev_backend(ggml_backend_t backend) override { dev_backend = backend; }
+    ggml_backend_t get_dev_backend() const { return dev_backend; }
+
     //
     // llama_memory_hybrid_idx specific API
     //
@@ -109,6 +112,15 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // Persistent device-resident kpool metadata (WS-18D: GGML_RDNA3_PERSISTENT_KPOOL_META)
+    struct kpool_dev_meta;
+    bool has_dev_kpool() const;
+    ggml_tensor * get_dev_pool_cells() const;
+    ggml_tensor * get_dev_pool_idxs() const;
+    void dev_kpool_invalidate_all();
+    void dev_kpool_invalidate_from(uint32_t pool_idx);
+    kpool_dev_meta * get_dev_kpool_meta() const { return kpool_dev.get(); }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -122,6 +134,7 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+    std::unique_ptr<kpool_dev_meta> kpool_dev;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -130,6 +143,8 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    ggml_backend_t dev_backend = nullptr;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -193,6 +208,9 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    bool has_dev_kpool() const;
+    ggml_tensor * view_dev_pool_cells(ggml_context * ctx, uint32_t n_pool) const;
+    ggml_tensor * view_dev_pool_idxs (ggml_context * ctx, uint32_t n_pool) const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
