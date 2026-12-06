@@ -2178,6 +2178,50 @@ static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx,
         return 0;
     }
 
+    // WS-4d: Fuse conv_k2(side=1) + ADD(residual) + RMS_NORM + MUL(w) + Q8_1_EXACT (10 sites/step in dflash2)
+#ifdef GGML_USE_HIP
+    static const bool fuse_draft_conv_norm = []() {
+        const char * s = std::getenv("GGML_RDNA3_FUSE_DRAFT_CONV_NORM");
+        return !s || s[0] != '0';
+    }();
+    if (fuse_draft_conv_norm && H == 2048 && (group_size % 4) == 0 && i + 21 <= cgraph->n_nodes &&
+        (result->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 17) == 1) {
+        ggml_tensor * add_n  = cgraph->nodes[i + 18];
+        ggml_tensor * norm_n = cgraph->nodes[i + 19];
+        ggml_tensor * mul_n  = cgraph->nodes[i + 20];
+        if (add_n->op == GGML_OP_ADD && norm_n->op == GGML_OP_RMS_NORM && mul_n->op == GGML_OP_MUL &&
+            (norm_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 19) == 1 &&
+            norm_n->src[0] == add_n && (mul_n->src[0] == norm_n || mul_n->src[1] == norm_n)) {
+            const ggml_tensor * res_t = (add_n->src[0] == result) ? add_n->src[1]
+                                      : (add_n->src[1] == result) ? add_n->src[0] : nullptr;
+            const ggml_tensor * w_t   = (mul_n->src[0] == norm_n) ? mul_n->src[1] : mul_n->src[0];
+            if (res_t && w_t &&
+                res_t->type == GGML_TYPE_F32 && w_t->type == GGML_TYPE_F32 &&
+                add_n->type == GGML_TYPE_F32 && mul_n->type == GGML_TYPE_F32 &&
+                res_t->ne[0] == 2048 && res_t->ne[1] == n_tokens && res_t->ne[2] == 1 && res_t->ne[3] == 1 &&
+                w_t->ne[0] == 2048 && w_t->ne[1] == 1 && w_t->ne[2] == 1 && w_t->ne[3] == 1 &&
+                add_n->ne[0] == 2048 && add_n->ne[1] == n_tokens && mul_n->ne[0] == 2048 && mul_n->ne[1] == n_tokens &&
+                ggml_is_contiguous(res_t) && ggml_is_contiguous(w_t) &&
+                ggml_is_contiguous(add_n) && ggml_is_contiguous(mul_n) &&
+                !ggml_cuda_tensors_overlap(add_n, hidden) && !ggml_cuda_tensors_overlap(add_n, dynamic) &&
+                !ggml_cuda_tensors_overlap(add_n, base)   && !ggml_cuda_tensors_overlap(add_n, w_t) &&
+                !ggml_cuda_tensors_overlap(mul_n, hidden) && !ggml_cuda_tensors_overlap(mul_n, dynamic) &&
+                !ggml_cuda_tensors_overlap(mul_n, base)   && !ggml_cuda_tensors_overlap(mul_n, res_t) &&
+                !ggml_cuda_tensors_overlap(mul_n, w_t)    && !ggml_cuda_tensors_overlap(mul_n, add_n)) {
+                int out_nodes_ext[] = { i + 18, i + 20 };
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 21, out_nodes_ext, 2)) {
+                    float eps = 0.0f;
+                    memcpy(&eps, norm_n->op_params, sizeof(float));
+                    ggml_cuda_op_dflash2_conv_k2_add_rms_mul_q8_2048(
+                        *cuda_ctx, hidden, dynamic, base, res_t, w_t, add_n, mul_n,
+                        block_size, group_size, side, eps);
+                    return 20;
+                }
+            }
+        }
+    }
+#endif
+
     int out_nodes[] = { i + 17 };
     if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 18, out_nodes, 1)) {
         return 0;
@@ -5626,6 +5670,44 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(logits_n), cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gate_n), cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(anchor_src), cgraph->nodes[i]);
+            }
+        }
+        // WS-4d: keep conv_k2 inputs (hidden, dynamic, base, res_t) alive until ADD + RMS_NORM + MUL finishes
+        if (cgraph->nodes[i]->op == GGML_OP_CONT && i + 20 < cgraph->n_nodes &&
+            cgraph->nodes[i + 17]->op == GGML_OP_ADD &&
+            cgraph->nodes[i + 18]->op == GGML_OP_ADD &&
+            cgraph->nodes[i + 19]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 20]->op == GGML_OP_MUL) {
+            static const bool en_ws4d = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_DRAFT_CONV_NORM");
+                return !s || s[0] != '0';
+            }();
+            if (en_ws4d) {
+                ggml_tensor * cont_c   = cgraph->nodes[i + 0];
+                ggml_tensor * base_v1  = cgraph->nodes[i + 3];
+                ggml_tensor * term0    = cgraph->nodes[i + 9];
+                ggml_tensor * result_n = cgraph->nodes[i + 17];
+                ggml_tensor * add_n    = cgraph->nodes[i + 18];
+                ggml_tensor * mul_n    = cgraph->nodes[i + 20];
+                if (cont_c->src[0] && cont_c->src[0]->src[0] && cont_c->src[0]->src[0]->src[0] &&
+                    base_v1->op == GGML_OP_VIEW && base_v1->view_src &&
+                    term0->op == GGML_OP_MUL && term0->src[0] && term0->src[0]->src[0] && term0->src[0]->src[0]->src[0]) {
+                    ggml_tensor * dynamic = cont_c->src[0]->src[0]->src[0];
+                    ggml_tensor * base    = base_v1->view_src;
+                    ggml_tensor * hidden  = term0->src[0]->src[0]->src[0];
+                    ggml_tensor * res_t   = (add_n->src[0] == result_n) ? add_n->src[1]
+                                          : (add_n->src[1] == result_n) ? add_n->src[0] : nullptr;
+                    params->add_alloc_dep(params->user_data, hidden,  add_n);
+                    params->add_alloc_dep(params->user_data, dynamic, add_n);
+                    params->add_alloc_dep(params->user_data, base,    add_n);
+                    params->add_alloc_dep(params->user_data, hidden,  mul_n);
+                    params->add_alloc_dep(params->user_data, dynamic, mul_n);
+                    params->add_alloc_dep(params->user_data, base,    mul_n);
+                    if (res_t) {
+                        params->add_alloc_dep(params->user_data, res_t, add_n);
+                        params->add_alloc_dep(params->user_data, res_t, mul_n);
+                    }
+                }
             }
         }
 #endif

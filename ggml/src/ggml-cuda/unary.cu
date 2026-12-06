@@ -659,6 +659,165 @@ void ggml_cuda_op_dflash2_conv_k2_f32(
 #endif
 }
 
+#ifdef GGML_USE_HIP
+template <bool emit_q8>
+static __global__ __launch_bounds__(512) void rdna3_dflash2_conv_k2_add_rms_mul_q8_2048(
+        const float4 * __restrict__ hidden4,
+        const float  * __restrict__ dynamic,
+        const float4 * __restrict__ base4,
+        const float4 * __restrict__ res4,
+        const float4 * __restrict__ norm_w4,
+        float4       * __restrict__ add_dst4,
+        float4       * __restrict__ mul_dst4,
+        block_q8_1   * __restrict__ q8_out,
+        const int block_size,
+        const int group_size,
+        const int n_groups,
+        const int side,
+        const float eps) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int tok  = blockIdx.x;
+
+    const int64_t row_off = int64_t(tok) * 512;
+    const int t = tok % block_size;
+    const int g = (tid * 4) / group_size;
+
+    const float  * dyn_tok = dynamic + (size_t) tok * (4 * n_groups) + (size_t) side * (2 * n_groups);
+    const float4 * base_s0 = base4   + (size_t) side * 1024;
+
+    const float  d0 = dyn_tok[g];
+    const float4 b0 = base_s0[tid];
+    const float4 h0 = hidden4[row_off + tid];
+
+    float c0 = h0.x * (d0 + b0.x);
+    float c1 = h0.y * (d0 + b0.y);
+    float c2 = h0.z * (d0 + b0.z);
+    float c3 = h0.w * (d0 + b0.w);
+
+    if (t > 0) {
+        const float  d1 = dyn_tok[n_groups + g];
+        const float4 b1 = base_s0[512 + tid];
+        const float4 h1 = hidden4[row_off - 512 + tid];
+        c0 += h1.x * (d1 + b1.x);
+        c1 += h1.y * (d1 + b1.y);
+        c2 += h1.z * (d1 + b1.z);
+        c3 += h1.w * (d1 + b1.w);
+    }
+
+    const float4 vr = res4[row_off + tid];
+    const float4 vx = make_float4(vr.x + c0, vr.y + c1, vr.z + c2, vr.w + c3);
+    add_dst4[row_off + tid] = vx;
+
+    float sq = vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+    sq = warp_reduce_sum<32>(sq);
+
+    __shared__ float smem[16];
+    __shared__ float s_scale;
+    if (lane == 0) {
+        smem[wave] = sq;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        float sum = (lane < 16) ? smem[lane] : 0.0f;
+        sum = warp_reduce_sum<32>(sum);
+        if (lane == 0) {
+            s_scale = rsqrtf(sum / 2048.0f + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv_rms = s_scale;
+    const float4 vw = norm_w4[tid];
+    const float4 vy = make_float4(vx.x * inv_rms * vw.x, vx.y * inv_rms * vw.y,
+                                  vx.z * inv_rms * vw.z, vx.w * inv_rms * vw.w);
+    mul_dst4[row_off + tid] = vy;
+
+    if constexpr (emit_q8) {
+        float amax = fmaxf(fmaxf(fabsf(vy.x), fabsf(vy.y)), fmaxf(fabsf(vy.z), fabsf(vy.w)));
+#pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffULL, amax, mask, 32));
+        }
+        const float d = amax / 127.0f;
+        const int8_t q0 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.x / d);
+        const int8_t q1 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.y / d);
+        const int8_t q2 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.z / d);
+        const int8_t q3 = (amax == 0.0f) ? (int8_t) 0 : (int8_t) roundf(vy.w / d);
+        int qsum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            qsum += __shfl_xor_sync(0xffffffffULL, qsum, mask, 32);
+        }
+        const int sub_lane    = tid & 7;
+        const int64_t blk_idx = int64_t(tok) * 64 + (tid >> 3);
+        q8_out[blk_idx].qs[sub_lane * 4 + 0] = q0;
+        q8_out[blk_idx].qs[sub_lane * 4 + 1] = q1;
+        q8_out[blk_idx].qs[sub_lane * 4 + 2] = q2;
+        q8_out[blk_idx].qs[sub_lane * 4 + 3] = q3;
+        if (sub_lane == 0) {
+            q8_out[blk_idx].ds = make_half2(d, d * qsum);
+        }
+    } else {
+        GGML_UNUSED(q8_out);
+    }
+}
+#endif
+
+void ggml_cuda_op_dflash2_conv_k2_add_rms_mul_q8_2048(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hidden,
+        const ggml_tensor * dynamic,
+        const ggml_tensor * base,
+        const ggml_tensor * residual,
+        const ggml_tensor * norm_w,
+        ggml_tensor * add_dst,
+        ggml_tensor * mul_dst,
+        int64_t block_size,
+        int64_t group_size,
+        int side,
+        float eps) {
+#ifdef GGML_USE_HIP
+    const int n_tokens = (int) hidden->ne[1];
+    const int n_groups = (int) (2048 / group_size);
+    ctx.rdna3_cache.invalidate_range(add_dst->data, ggml_nbytes(add_dst));
+    ctx.rdna3_cache.invalidate_range(mul_dst->data, ggml_nbytes(mul_dst));
+    const dim3 grid(n_tokens, 1, 1);
+    if (ctx.rdna3_cache.enabled && n_tokens >= 1 && n_tokens <= 8) {
+        const size_t q8_bytes = size_t(n_tokens) * 64 * sizeof(block_q8_1);
+        if (char * slot = ctx.rdna3_cache.allocate(
+                mul_dst->data, ggml_nbytes(mul_dst), 2048, n_tokens,
+                2048 * sizeof(float), uint8_t(0), q8_bytes)) {
+            rdna3_dflash2_conv_k2_add_rms_mul_q8_2048<true><<<grid, 512, 0, ctx.stream()>>>(
+                static_cast<const float4 *>(hidden->data),
+                static_cast<const float *>(dynamic->data),
+                static_cast<const float4 *>(base->data),
+                static_cast<const float4 *>(residual->data),
+                static_cast<const float4 *>(norm_w->data),
+                static_cast<float4 *>(add_dst->data),
+                static_cast<float4 *>(mul_dst->data),
+                reinterpret_cast<block_q8_1 *>(slot),
+                (int) block_size, (int) group_size, n_groups, side, eps);
+            return;
+        }
+    }
+    rdna3_dflash2_conv_k2_add_rms_mul_q8_2048<false><<<grid, 512, 0, ctx.stream()>>>(
+        static_cast<const float4 *>(hidden->data),
+        static_cast<const float *>(dynamic->data),
+        static_cast<const float4 *>(base->data),
+        static_cast<const float4 *>(residual->data),
+        static_cast<const float4 *>(norm_w->data),
+        static_cast<float4 *>(add_dst->data),
+        static_cast<float4 *>(mul_dst->data),
+        nullptr,
+        (int) block_size, (int) group_size, n_groups, side, eps);
+#else
+    GGML_UNUSED_VARS(ctx, hidden, dynamic, base, residual, norm_w, add_dst, mul_dst, block_size, group_size, side, eps);
+#endif
+}
+
 void ggml_cuda_op_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_sigmoid>(ctx, dst);
 }

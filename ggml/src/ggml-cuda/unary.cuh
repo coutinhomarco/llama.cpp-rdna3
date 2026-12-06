@@ -59,6 +59,20 @@ void ggml_cuda_op_dflash2_conv_k2_f32(
         int64_t group_size,
         int side);
 
+void ggml_cuda_op_dflash2_conv_k2_add_rms_mul_q8_2048(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hidden,
+        const ggml_tensor * dynamic,
+        const ggml_tensor * base,
+        const ggml_tensor * residual,
+        const ggml_tensor * norm_w,
+        ggml_tensor * add_dst,
+        ggml_tensor * mul_dst,
+        int64_t block_size,
+        int64_t group_size,
+        int side,
+        float eps);
+
 void ggml_cuda_op_hardsigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_exp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
