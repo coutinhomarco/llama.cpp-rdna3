@@ -338,7 +338,8 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3) {
+        int64_t nem3,
+        float const_w = 0.0f) {
     GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
     const int i_stream = blockIdx.z;
@@ -354,11 +355,11 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
 #pragma unroll
     for (int b = 0; b < NQ; ++b) {
         const char  * qb = (const char  *) Q + b * nbq2 + i_stream * nbq3;
-        const float * wb = (const float *) ((const char *) W + b * nbw1 + i_stream * nbw3);
+        const float * wb = W ? (const float *) ((const char *) W + b * nbw1 + i_stream * nbw3) : nullptr;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             q_reg[b][h] = *(const float4 *) (qb + h * nbq1 + i_lane * sizeof(float4));
-            w_reg[b][h] = wb[h];
+            w_reg[b][h] = wb ? wb[h] : const_w;
         }
     }
 
@@ -909,3 +910,62 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
             return false;
     }
 }
+
+#ifdef GGML_USE_HIP
+bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float const_w) {
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_RDNA3_0(cc) || q->ne[0] != 128 || q->ne[1] != 4 ||
+        q->ne[2] < 1 || q->ne[2] > 8 || q->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16) {
+        return false;
+    }
+    GGML_TENSOR_LOCALS(int64_t, neq, q, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q, nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbw, w, nb)
+    GGML_TENSOR_LOCALS(int64_t, nem, m, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm, m, nb)
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
+    GGML_UNUSED_VARS(neq0, neq1, nek0, nek1, nek3, nem0, nem1, nem2, nbq0, nbk0, nbw0, nbm0, nb0);
+
+    const int64_t n_stream = neq3;
+    const int64_t n_batch  = neq2;
+    const int64_t n_kv     = nek2;
+    constexpr int K_VECS_PER_WARP  = 8;
+    constexpr int WARPS_PER_BLOCK  = 8;
+    constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+    dim3 block(32, WARPS_PER_BLOCK);
+    int num_kv_blocks = (int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK);
+    dim3 grid(num_kv_blocks, 1, (uint32_t) n_stream);
+    for (int64_t b0 = 0; b0 < n_batch; b0 += 4) {
+        const int chunk = (int) std::min<int64_t>(4, n_batch - b0);
+        const float * q_ptr   = (const float *) ((const char *) q->data   + b0 * nbq2);
+        const half  * m_ptr   = (const half  *) ((const char *) m->data   + b0 * nbm1);
+        float       * dst_ptr = (float       *) ((char       *) dst->data + b0 * nb1);
+        auto launch_nq = [&](auto nq_tag) -> bool {
+            constexpr int NQ = decltype(nq_tag)::value;
+            switch (k->type) {
+                case GGML_TYPE_F16:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F16,  NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_Q4_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_Q4_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_1, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_Q5_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_Q5_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_1, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_Q8_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q8_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_BF16: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_BF16, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                case GGML_TYPE_F32:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F32,  NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+                default: return false;
+            }
+        };
+        bool ok = (chunk == 1) ? launch_nq(std::integral_constant<int, 1>{})
+                : (chunk == 2) ? launch_nq(std::integral_constant<int, 2>{})
+                : (chunk == 3) ? launch_nq(std::integral_constant<int, 3>{})
+                               : launch_nq(std::integral_constant<int, 4>{});
+        if (!ok) return false;
+    }
+    return true;
+}
+#endif

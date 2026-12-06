@@ -421,3 +421,116 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+#ifdef GGML_USE_HIP
+// Phase 4E-1a: Fused FILL(0) + CONCAT(k_raw, pzero) + RESHAPE + SET_ROWS (quantized or F16/F32)
+// Eliminates fill_kernel + concat_cont + packed DRAM roundtrip across 10 QSA layers (20 launches/step).
+template <typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *)>
+static __global__ void rdna3_qsa_pack_zero_set_rows_quant(
+        const float * __restrict__ k_raw,
+        const idx_t * __restrict__ k_idxs,
+        block_type  * __restrict__ dst,
+        const int64_t idx_dim,
+        const int64_t nt,
+        const int64_t s_kraw,
+        const int64_t s_idx0,
+        const int64_t s_dst1_bytes) {
+    const int64_t nblk_half = idx_dim / qk;
+    const int64_t nblk_row  = nblk_half * 2;
+    const int64_t tid       = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= nt * nblk_row) {
+        return;
+    }
+    const int64_t tok = tid / nblk_row;
+    const int64_t blk = tid % nblk_row;
+    const int64_t dst_row = (int64_t) k_idxs[tok * s_idx0];
+    block_type * dst_blk = dst + (dst_row * s_dst1_bytes) / sizeof(block_type) + blk;
+    if (blk < nblk_half) {
+        quantize_func(k_raw + tok * s_kraw + blk * qk, dst_blk);
+    } else {
+        float zeros[qk];
+#pragma unroll
+        for (int j = 0; j < qk; ++j) {
+            zeros[j] = 0.0f;
+        }
+        quantize_func(zeros, dst_blk);
+    }
+}
+
+template <typename idx_t, typename dst_t>
+static __global__ void rdna3_qsa_pack_zero_set_rows_scalar(
+        const float * __restrict__ k_raw,
+        const idx_t * __restrict__ k_idxs,
+        dst_t       * __restrict__ dst,
+        const int64_t idx_dim,
+        const int64_t nt,
+        const int64_t s_kraw,
+        const int64_t s_idx0,
+        const int64_t s_dst1) {
+    const int64_t row_elems = idx_dim * 2;
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= nt * row_elems) {
+        return;
+    }
+    const int64_t tok = tid / row_elems;
+    const int64_t col = tid % row_elems;
+    const int64_t dst_row = (int64_t) k_idxs[tok * s_idx0];
+    const float v = (col < idx_dim) ? k_raw[tok * s_kraw + col] : 0.0f;
+    dst[dst_row * s_dst1 + col] = ggml_cuda_cast<dst_t>(v);
+}
+
+bool ggml_cuda_op_rdna3_qsa_pack_zero_set_rows(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k_raw,
+        const ggml_tensor * k_idxs,
+        ggml_tensor * dst) {
+    if (k_raw->type != GGML_TYPE_F32 || k_raw->nb[0] != sizeof(float) ||
+        k_raw->ne[2] != 1 || k_raw->ne[3] != 1 ||
+        (k_idxs->type != GGML_TYPE_I64 && k_idxs->type != GGML_TYPE_I32) ||
+        k_idxs->ne[1] != 1 || k_idxs->ne[2] != 1 || k_idxs->ne[3] != 1 ||
+        dst->ne[0] != 2 * k_raw->ne[0] || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+        k_idxs->ne[0] != k_raw->ne[1]) {
+        return false;
+    }
+    const int64_t idx_dim = k_raw->ne[0];
+    const int64_t nt      = k_raw->ne[1];
+    const int64_t s_kraw  = k_raw->nb[1] / sizeof(float);
+    cudaStream_t stream   = ctx.stream();
+
+    auto launch_quant = [&](auto idx_tag) -> bool {
+        using idx_t = decltype(idx_tag);
+        const int64_t s_idx0 = k_idxs->nb[0] / sizeof(idx_t);
+        const auto * idx_p   = static_cast<const idx_t *>(k_idxs->data);
+        const auto * kr_p    = static_cast<const float *>(k_raw->data);
+        if (dst->type == GGML_TYPE_Q5_0 || dst->type == GGML_TYPE_Q4_0 ||
+            dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_1 || dst->type == GGML_TYPE_Q5_1) {
+            if ((idx_dim % 32) != 0) return false;
+            const int64_t nblk = nt * (2 * idx_dim / 32);
+            const int bs = 64;
+            const int gs = (int) ((nblk + bs - 1) / bs);
+            switch (dst->type) {
+                case GGML_TYPE_Q5_0: rdna3_qsa_pack_zero_set_rows_quant<idx_t, block_q5_0, QK5_0, quantize_f32_q5_0_block><<<gs, bs, 0, stream>>>(kr_p, idx_p, (block_q5_0 *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1]); return true;
+                case GGML_TYPE_Q4_0: rdna3_qsa_pack_zero_set_rows_quant<idx_t, block_q4_0, QK4_0, quantize_f32_q4_0_block><<<gs, bs, 0, stream>>>(kr_p, idx_p, (block_q4_0 *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1]); return true;
+                case GGML_TYPE_Q8_0: rdna3_qsa_pack_zero_set_rows_quant<idx_t, block_q8_0, QK8_0, quantize_f32_q8_0_block><<<gs, bs, 0, stream>>>(kr_p, idx_p, (block_q8_0 *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1]); return true;
+                case GGML_TYPE_Q4_1: rdna3_qsa_pack_zero_set_rows_quant<idx_t, block_q4_1, QK4_1, quantize_f32_q4_1_block><<<gs, bs, 0, stream>>>(kr_p, idx_p, (block_q4_1 *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1]); return true;
+                case GGML_TYPE_Q5_1: rdna3_qsa_pack_zero_set_rows_quant<idx_t, block_q5_1, QK5_1, quantize_f32_q5_1_block><<<gs, bs, 0, stream>>>(kr_p, idx_p, (block_q5_1 *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1]); return true;
+                default: return false;
+            }
+        }
+        if (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) {
+            const int64_t ne = nt * (2 * idx_dim);
+            const int bs = 256;
+            const int gs = (int) ((ne + bs - 1) / bs);
+            if (dst->type == GGML_TYPE_F16) {
+                rdna3_qsa_pack_zero_set_rows_scalar<idx_t, half><<<gs, bs, 0, stream>>>(kr_p, idx_p, (half *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1] / sizeof(half));
+                return true;
+            }
+            rdna3_qsa_pack_zero_set_rows_scalar<idx_t, float><<<gs, bs, 0, stream>>>(kr_p, idx_p, (float *)dst->data, idx_dim, nt, s_kraw, s_idx0, dst->nb[1] / sizeof(float));
+            return true;
+        }
+        return false;
+    };
+
+    return (k_idxs->type == GGML_TYPE_I64) ? launch_quant(int64_t(0)) : launch_quant(int32_t(0));
+}
+#endif
