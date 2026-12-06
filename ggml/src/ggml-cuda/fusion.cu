@@ -3655,6 +3655,94 @@ static int ggml_cuda_try_fuse_dflash2_selector_tail(ggml_backend_cuda_context * 
     rdna3_fusion_hit("4A_dflash2_post_topk_pack");
     return last - i;
 }
+// Phase 4C-2b: Fused Shared-Expert Gate (MUL_MAT + SIGMOID + MUL + ADD) + DSV4_HC_POST (VIEW + SIGMOID + SCALE + HC_POST)
+// Eliminates rdna3_shgate_sigmoid_mul_add_f32 + ffn_out roundtrip (40 launches/step across 40 FFN layers).
+static __global__ __launch_bounds__(256, 4) void rdna3_shgate_dsv4_hc_post_f32(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        const float * __restrict__ shexp,
+        const float * __restrict__ moe,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        float       * __restrict__ dst,
+        const int64_t ne00_4,
+        const int64_t x_nb1_f32,
+        const int64_t shexp_nb1_f32,
+        const int64_t moe_nb1_f32,
+        const int64_t res_s1_4,
+        const int64_t res_s2_4,
+        const int64_t post_s0,
+        const int64_t post_s1,
+        const int64_t dst_s1_4,
+        const int64_t dst_s2_4,
+        const float   gate_scale_out) {
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float4 * w4 = reinterpret_cast<const float4 *>(w);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (int64_t) tok * x_nb1_f32);
+
+    float sum = 0.0f;
+    for (int64_t j = tid; j < ne00_4; j += 256) {
+        const float4 wv = w4[j];
+        const float4 xv = x4[j];
+        sum = __fmaf_rn(wv.x, xv.x, sum);
+        sum = __fmaf_rn(wv.y, xv.y, sum);
+        sum = __fmaf_rn(wv.z, xv.z, sum);
+        sum = __fmaf_rn(wv.w, xv.w, sum);
+    }
+
+    sum = warp_reduce_sum<32>(sum);
+    __shared__ float smem[8];
+    __shared__ float smem_p[4];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        smem[warp] = sum;
+    }
+    if (tid < 4) {
+        const float pv = post[(int64_t) tid * post_s0 + (int64_t) tok * post_s1];
+        smem_p[tid] = gate_scale_out * (1.0f / (1.0f + expf(-pv)));
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum<8>(v);
+        if (lane == 0) {
+            smem[0] = 1.0f / (1.0f + expf(-v));
+        }
+    }
+    __syncthreads();
+
+    const float g  = smem[0];
+    const float p0 = smem_p[0];
+    const float p1 = smem_p[1];
+    const float p2 = smem_p[2];
+    const float p3 = smem_p[3];
+
+    const float4 * s4 = reinterpret_cast<const float4 *>(shexp + (int64_t) tok * shexp_nb1_f32);
+    const float4 * m4 = reinterpret_cast<const float4 *>(moe   + (int64_t) tok * moe_nb1_f32);
+    const float4 * r4 = reinterpret_cast<const float4 *>(residual) + (int64_t) tok * res_s2_4;
+    float4       * d4 = reinterpret_cast<float4 *>(dst)            + (int64_t) tok * dst_s2_4;
+
+    for (int64_t j = tid; j < ne00_4; j += 256) {
+        const float4 sv = s4[j];
+        const float4 mv = m4[j];
+        const float x0 = __fadd_rn(mv.x, __fmul_rn(sv.x, g));
+        const float x1 = __fadd_rn(mv.y, __fmul_rn(sv.y, g));
+        const float x2 = __fadd_rn(mv.z, __fmul_rn(sv.z, g));
+        const float x3 = __fadd_rn(mv.w, __fmul_rn(sv.w, g));
+
+        const float4 rv0 = r4[0 * res_s1_4 + j];
+        d4[0 * dst_s1_4 + j] = make_float4(x0 * p0 + rv0.x, x1 * p0 + rv0.y, x2 * p0 + rv0.z, x3 * p0 + rv0.w);
+        const float4 rv1 = r4[1 * res_s1_4 + j];
+        d4[1 * dst_s1_4 + j] = make_float4(x0 * p1 + rv1.x, x1 * p1 + rv1.y, x2 * p1 + rv1.z, x3 * p1 + rv1.w);
+        const float4 rv2 = r4[2 * res_s1_4 + j];
+        d4[2 * dst_s1_4 + j] = make_float4(x0 * p2 + rv2.x, x1 * p2 + rv2.y, x2 * p2 + rv2.z, x3 * p2 + rv2.w);
+        const float4 rv3 = r4[3 * res_s1_4 + j];
+        d4[3 * dst_s1_4 + j] = make_float4(x0 * p3 + rv3.x, x1 * p3 + rv3.y, x2 * p3 + rv3.z, x3 * p3 + rv3.w);
+    }
+}
 #endif
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -4051,14 +4139,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
-
+#ifdef GGML_USE_HIP
+                cuda_ctx->rdna3_cache.invalidate_range(glu->data, ggml_nbytes(glu));
+#endif
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            bool rdna3_shexp_mmvq_glu = false;
+#ifdef GGML_USE_HIP
+            {
+                static const bool en_shexp = []() {
+                    const char * s = std::getenv("GGML_RDNA3_FUSE_SHARED_EXPERT");
+                    return s && s[0] != '0';
+                }();
+                const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                if (en_shexp && GGML_CUDA_CC_IS_RDNA3_0(cc) && op == GGML_OP_MUL_MAT &&
+                    up->ne[0] <= 1024 && up->ne[1] >= 2 && up->ne[1] <= MMVQ_MAX_BATCH_SIZE && up->ne[2] == 1 && up->ne[3] == 1 &&
+                    (up->ne[0] % 32) == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(glu) &&
+                    !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
+                    ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) &&
+                    (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && glu->type == GGML_TYPE_F32) {
+                    switch (src0->type) {
+                        case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0: case GGML_TYPE_Q3_K:
+                        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+                        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
+                            rdna3_shexp_mmvq_glu = true;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+#endif
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) || rdna3_shexp_mmvq_glu) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -4080,7 +4196,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
-
+#ifdef GGML_USE_HIP
+                cuda_ctx->rdna3_cache.invalidate_range(glu->data, ggml_nbytes(glu));
+#endif
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
@@ -4213,6 +4331,131 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             }
         }
     }
+
+#ifdef GGML_USE_HIP
+    // Phase 4C-2b: Fuse MUL_MAT(shgate) + SIGMOID + MUL + ADD + VIEW + SIGMOID + SCALE + DSV4_HC_POST -> 1 kernel
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 7 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+        cgraph->nodes[i + 2]->op == GGML_OP_MUL && cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+        cgraph->nodes[i + 4]->op == GGML_OP_VIEW &&
+        cgraph->nodes[i + 5]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 5]) == GGML_UNARY_OP_SIGMOID &&
+        cgraph->nodes[i + 6]->op == GGML_OP_SCALE && cgraph->nodes[i + 7]->op == GGML_OP_DSV4_HC_POST) {
+        static const bool en_shexp = []() {
+            const char * s = std::getenv("GGML_RDNA3_FUSE_SHARED_EXPERT");
+            return s && s[0] != '0';
+        }();
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (en_shexp && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+            // Check internal-only use of nodes i..i+6 (allowing read-only VIEW at i+4 to reference external SCALE)
+            bool sub_ok = true;
+            for (int k = 0; k < 8 && sub_ok; ++k) {
+                const ggml_tensor * nd = cgraph->nodes[i + k];
+                if ((nd->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    sub_ok = false;
+                    break;
+                }
+                if (k == 7) {
+                    continue;
+                }
+                if ((nd->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                    sub_ok = false;
+                    break;
+                }
+                int sub_uses = 0;
+                for (int j = k + 1; j < 8; ++j) {
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (cgraph->nodes[i + j]->src[s] == nd) {
+                            sub_uses++;
+                        }
+                    }
+                }
+                if (sub_uses != ggml_node_get_use_count(cgraph, i + k)) {
+                    sub_ok = false;
+                }
+            }
+            if (sub_ok) {
+                const ggml_tensor * mm_node   = cgraph->nodes[i + 0];
+                const ggml_tensor * sig1_node = cgraph->nodes[i + 1];
+                const ggml_tensor * mul_node  = cgraph->nodes[i + 2];
+                const ggml_tensor * add_node  = cgraph->nodes[i + 3];
+                const ggml_tensor * view_p    = cgraph->nodes[i + 4];
+                const ggml_tensor * sig2_node = cgraph->nodes[i + 5];
+                const ggml_tensor * scale_p   = cgraph->nodes[i + 6];
+                ggml_tensor       * hc_post   = cgraph->nodes[i + 7];
+
+                const ggml_tensor * w     = mm_node->src[0];
+                const ggml_tensor * x     = mm_node->src[1];
+                const ggml_tensor * shexp = (mul_node->src[0] == sig1_node) ? mul_node->src[1]
+                                          : (mul_node->src[1] == sig1_node) ? mul_node->src[0] : nullptr;
+                const ggml_tensor * moe   = (add_node->src[0] == mul_node)  ? add_node->src[1]
+                                          : (add_node->src[1] == mul_node)  ? add_node->src[0] : nullptr;
+                const ggml_tensor * resid = hc_post->src[1];
+                const ggml_tensor * comb  = hc_post->src[3];
+                float scale_out = 1.0f, bias_out = 0.0f;
+                memcpy(&scale_out, (const float *) scale_p->op_params + 0, sizeof(float));
+                memcpy(&bias_out,  (const float *) scale_p->op_params + 1, sizeof(float));
+
+                if (sig1_node->src[0] == mm_node && shexp && moe && resid && comb == nullptr &&
+                    sig2_node->src[0] == view_p && scale_p->src[0] == sig2_node && bias_out == 0.0f &&
+                    hc_post->src[0] == add_node && hc_post->src[2] == scale_p &&
+                    w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+                    shexp->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 &&
+                    resid->type == GGML_TYPE_F32 && view_p->type == GGML_TYPE_F32 && hc_post->type == GGML_TYPE_F32 &&
+                    mm_node->ne[0] == 1 && mm_node->ne[1] >= 1 && mm_node->ne[1] <= 8 &&
+                    mm_node->ne[2] == 1 && mm_node->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                    shexp->ne[0] == w->ne[0] && shexp->ne[1] == mm_node->ne[1] && shexp->ne[2] == 1 && shexp->ne[3] == 1 &&
+                    ggml_are_same_shape(shexp, moe) &&
+                    resid->ne[0] == w->ne[0] && resid->ne[1] == 4 && resid->ne[2] == mm_node->ne[1] && resid->ne[3] == 1 &&
+                    ggml_are_same_shape(resid, hc_post) &&
+                    view_p->ne[0] == 4 && view_p->ne[1] == mm_node->ne[1] &&
+                    (w->ne[0] % 4) == 0 && ggml_is_contiguous(w) &&
+                    x->nb[0] == sizeof(float) && shexp->nb[0] == sizeof(float) && moe->nb[0] == sizeof(float) &&
+                    resid->nb[0] == sizeof(float) && hc_post->nb[0] == sizeof(float) &&
+                    (reinterpret_cast<uintptr_t>(w->data)       & 15) == 0 &&
+                    (reinterpret_cast<uintptr_t>(x->data)       & 15) == 0 &&
+                    (reinterpret_cast<uintptr_t>(shexp->data)   & 15) == 0 &&
+                    (reinterpret_cast<uintptr_t>(moe->data)     & 15) == 0 &&
+                    (reinterpret_cast<uintptr_t>(resid->data)   & 15) == 0 &&
+                    (reinterpret_cast<uintptr_t>(hc_post->data) & 15) == 0 &&
+                    (x->nb[1] & 15) == 0 && (shexp->nb[1] & 15) == 0 && (moe->nb[1] & 15) == 0 &&
+                    (resid->nb[1] & 15) == 0 && (resid->nb[2] & 15) == 0 &&
+                    (hc_post->nb[1] & 15) == 0 && (hc_post->nb[2] & 15) == 0) {
+                    const bool resid_safe = !ggml_cuda_tensors_overlap(hc_post, resid) ||
+                        (hc_post->data == resid->data && hc_post->nb[1] == resid->nb[1] && hc_post->nb[2] == resid->nb[2]);
+                    if (!ggml_cuda_tensors_overlap(hc_post, w) &&
+                        !ggml_cuda_tensors_overlap(hc_post, x) &&
+                        !ggml_cuda_tensors_overlap(hc_post, shexp) &&
+                        !ggml_cuda_tensors_overlap(hc_post, moe) &&
+                        !ggml_cuda_tensors_overlap(hc_post, view_p) &&
+                        resid_safe) {
+                        cuda_ctx->rdna3_cache.invalidate_range(hc_post->data, ggml_nbytes(hc_post));
+                        rdna3_shgate_dsv4_hc_post_f32<<<dim3(int(mm_node->ne[1])), 256, 0, cuda_ctx->stream()>>>(
+                            static_cast<const float *>(w->data),
+                            static_cast<const float *>(x->data),
+                            static_cast<const float *>(shexp->data),
+                            static_cast<const float *>(moe->data),
+                            static_cast<const float *>(resid->data),
+                            static_cast<const float *>(view_p->data),
+                            static_cast<float *>(hc_post->data),
+                            w->ne[0] / 4,
+                            x->nb[1] / sizeof(float),
+                            shexp->nb[1] / sizeof(float),
+                            moe->nb[1] / sizeof(float),
+                            resid->nb[1] / sizeof(float4),
+                            resid->nb[2] / sizeof(float4),
+                            view_p->nb[0] / sizeof(float),
+                            view_p->nb[1] / sizeof(float),
+                            hc_post->nb[1] / sizeof(float4),
+                            hc_post->nb[2] / sizeof(float4),
+                            scale_out);
+                        rdna3_fusion_hit("4C2b_shgate_dsv4_hc_post");
+                        return 7;
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     // Fuse MUL_MAT(F32, ne01==1, ne11<=8) + SIGMOID + MUL + ADD (Qwen4 shared-expert gate + scale + resid add)
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 3 < cgraph->n_nodes &&
@@ -4535,6 +4778,34 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_cuda_op_mul_mat_use_fwht(cgraph->nodes[i + 4])) {
             if (cgraph->nodes[i]->src[0]) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + 4]);
+            }
+        }
+        // Package 4C-2b: keep shgate+shexp+moe+hc_inject external inputs alive until DSV4_HC_POST finishes
+        {
+            static const bool en_shexp = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_SHARED_EXPERT");
+                return s && s[0] != '0';
+            }();
+            if (en_shexp && cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 7 < cgraph->n_nodes &&
+                cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[1] >= 1 && cgraph->nodes[i]->ne[1] <= 8 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL && cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+                cgraph->nodes[i + 4]->op == GGML_OP_VIEW &&
+                cgraph->nodes[i + 5]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 5]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i + 6]->op == GGML_OP_SCALE && cgraph->nodes[i + 7]->op == GGML_OP_DSV4_HC_POST) {
+                ggml_tensor * mm_n    = cgraph->nodes[i + 0];
+                ggml_tensor * sig1_n  = cgraph->nodes[i + 1];
+                ggml_tensor * mul_n   = cgraph->nodes[i + 2];
+                ggml_tensor * add_n   = cgraph->nodes[i + 3];
+                ggml_tensor * view_p  = cgraph->nodes[i + 4];
+                ggml_tensor * hc_post = cgraph->nodes[i + 7];
+                ggml_tensor * x_t     = mm_n->src[1];
+                ggml_tensor * shexp_t = (mul_n->src[0] == sig1_n) ? mul_n->src[1] : mul_n->src[0];
+                ggml_tensor * moe_t   = (add_n->src[0] == mul_n)  ? add_n->src[1] : add_n->src[0];
+                if (x_t)     params->add_alloc_dep(params->user_data, x_t, hc_post);
+                if (shexp_t) params->add_alloc_dep(params->user_data, shexp_t, hc_post);
+                if (moe_t)   params->add_alloc_dep(params->user_data, moe_t, hc_post);
+                if (view_p->view_src) params->add_alloc_dep(params->user_data, view_p->view_src, hc_post);
             }
         }
         // Package 4A: keep DFlash2 selector tail inputs alive until dflash2_lattice finishes

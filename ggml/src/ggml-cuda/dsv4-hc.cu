@@ -101,7 +101,7 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, bool emit_q8 = false, bool emit_mmq_wmma = false>
+template <bool gated, bool emit_q8 = false, bool emit_mmq_wmma = false, bool emit_q8_exact = false>
 static __global__ void dsv4_hc_pre_f32(
         const float * x,
         const float * weights,
@@ -120,7 +120,8 @@ static __global__ void dsv4_hc_pre_f32(
         float   scale,
         block_q8_1 * __restrict__ q8_out,
         int64_t n_embd_padded,
-        int4 * __restrict__ mmq_q8_out) {
+        int4 * __restrict__ mmq_q8_out,
+        block_q8_1 * __restrict__ q8_exact_out) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -150,7 +151,7 @@ static __global__ void dsv4_hc_pre_f32(
     dst[i0*sd0 + it*sd1] = out_val;
 
     float amax = 0.0f;
-    if constexpr (emit_q8 || emit_mmq_wmma) {
+    if constexpr (emit_q8 || emit_mmq_wmma || emit_q8_exact) {
         amax = warp_reduce_max<32>(fabsf(out_val));
     }
 
@@ -166,6 +167,21 @@ static __global__ void dsv4_hc_pre_f32(
         }
     } else {
         GGML_UNUSED_VARS(q8_out, n_embd_padded);
+    }
+
+    if constexpr (emit_q8_exact) {
+        // Exact bit-for-bit match to quantize_q8_1 (roundf(x / d) + d * sum(q)) for MUL_MAT_ID MoE
+        const int lane = threadIdx.x & 31;
+        const float d = amax / 127.0f;
+        const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(out_val / d);
+        const int qsum = warp_reduce_sum<32, true>((int) q);
+        const int64_t blk_idx = it * (n_embd_padded / QK8_1) + (i0 >> 5);
+        q8_exact_out[blk_idx].qs[lane] = q;
+        if (lane == 0) {
+            q8_exact_out[blk_idx].ds = make_half2(d, d * qsum);
+        }
+    } else {
+        GGML_UNUSED(q8_exact_out);
     }
 
     if constexpr (emit_mmq_wmma) {
@@ -323,11 +339,16 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     block_q8_1 * q8_out = nullptr;
+    block_q8_1 * q8_exact_out = nullptr;
     int4 * mmq_q8_out = nullptr;
     const int64_t n_embd_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
 #ifdef GGML_USE_HIP
     static const bool rdna3_gdn_mmq_norm = []() {
         const char * s = std::getenv("GGML_RDNA3_GDN_MMQ_NORM");
+        return s && s[0] != '0';
+    }();
+    static const bool rdna3_moe_fuse_q8 = []() {
+        const char * s = std::getenv("GGML_RDNA3_MOE_FUSE_Q8");
         return s && s[0] != '0';
     }();
     if (ctx.rdna3_cache.enabled) {
@@ -339,6 +360,10 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const size_t q8_bytes = size_t(n_tokens) * size_t(n_embd_padded / QK8_1) * sizeof(block_q8_1);
             q8_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
                 dst->data, ggml_nbytes(dst), n_embd, n_tokens, dst->nb[1], uint8_t(0), q8_bytes));
+            if (rdna3_moe_fuse_q8) {
+                q8_exact_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
+                    dst->data, ggml_nbytes(dst), n_embd, n_tokens, dst->nb[1], uint8_t(3), q8_bytes));
+            }
             if (rdna3_gdn_mmq_norm && n_tokens >= 2 && (n_embd % QK_K) == 0) {
                 const size_t mmq_bytes = size_t(n_embd / QK_K) * MMQ_FEW_WMMA_Q8_1_INT4 * sizeof(int4);
                 mmq_q8_out = reinterpret_cast<int4 *>(ctx.rdna3_cache.allocate(
@@ -348,17 +373,19 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 #endif
 
-    auto kernel = (q8_out && mmq_q8_out) ? dsv4_hc_pre_f32<true, true, true>
-                : (q8_out                ? dsv4_hc_pre_f32<true, true, false>
-                : (gated                 ? dsv4_hc_pre_f32<true, false, false>
-                                         : dsv4_hc_pre_f32<false, false, false>));
+    auto kernel = (q8_out && mmq_q8_out && q8_exact_out) ? dsv4_hc_pre_f32<true, true, true, true>
+                : (q8_out && mmq_q8_out)                 ? dsv4_hc_pre_f32<true, true, true, false>
+                : (q8_out && q8_exact_out)               ? dsv4_hc_pre_f32<true, true, false, true>
+                : (q8_out)                               ? dsv4_hc_pre_f32<true, true, false, false>
+                : (gated ? dsv4_hc_pre_f32<true, false, false, false>
+                         : dsv4_hc_pre_f32<false, false, false, false>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
             nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float),
-            scale, q8_out, n_embd_padded, mmq_q8_out);
+            scale, q8_out, n_embd_padded, mmq_q8_out, q8_exact_out);
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
