@@ -5042,6 +5042,50 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
 
+            // WS-18C: GET_ROWS(k_storage[Q5_0/etc], pool_cells) + RESHAPE + FILL(const_w) + LIGHTNING_INDEXER
+            // Eliminates 10x k_get_rows (gather_pooled Q5_0->F32 5.8x scratch copy) and uses <=96 VGPR NT-load kernel.
+            if (node->op == GGML_OP_GET_ROWS && i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_FILL &&
+                cgraph->nodes[i + 3]->op == GGML_OP_LIGHTNING_INDEXER) {
+                static const bool en_qsa_idx_indirect = []() {
+                    const char * s = std::getenv("GGML_RDNA3_FUSE_QSA_INDEXER_Q5_0");
+                    return !s || s[0] != '0';
+                }();
+                if (en_qsa_idx_indirect) {
+                    const ggml_tensor * gr_n   = node;
+                    const ggml_tensor * rsh_n  = cgraph->nodes[i + 1];
+                    const ggml_tensor * fill_n = cgraph->nodes[i + 2];
+                    ggml_tensor       * li_n   = cgraph->nodes[i + 3];
+                    const ggml_tensor * k_src  = gr_n->src[0];
+                    const ggml_tensor * k_idxs = gr_n->src[1];
+                    if (rsh_n->src[0] == gr_n &&
+                        li_n->src[1] == rsh_n && li_n->src[2] == fill_n &&
+                        k_src && k_idxs && li_n->src[0] && li_n->src[3] &&
+                        li_n->src[0]->ne[0] == 128 && li_n->src[0]->ne[1] == 4 &&
+                        li_n->src[0]->ne[2] >= 1 && li_n->src[0]->ne[2] <= 8 && li_n->src[0]->ne[3] == 1 &&
+                        k_src->ne[0] == 128 && k_src->ne[2] == 1 && k_src->ne[3] == 1 &&
+                        k_idxs->type == GGML_TYPE_I32 && k_idxs->ne[0] == rsh_n->ne[2] &&
+                        k_idxs->ne[1] == 1 && k_idxs->ne[2] == 1 && k_idxs->ne[3] == 1 &&
+                        ggml_is_contiguous(k_idxs) &&
+                        ggml_node_get_use_count(cgraph, i) == 1 &&
+                        ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+                        ggml_node_get_use_count(cgraph, i + 2) == 1 &&
+                        (gr_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (rsh_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        (fill_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        !ggml_cuda_tensors_overlap(li_n, k_src) &&
+                        !ggml_cuda_tensors_overlap(li_n, k_idxs)) {
+                        float fill_val = 0.0f;
+                        memcpy(&fill_val, fill_n->op_params, sizeof(float));
+                        if (ggml_cuda_lightning_indexer_const_w_indirect(*cuda_ctx, li_n, k_src, k_idxs, fill_val)) {
+                            rdna3_fusion_hit("WS18C_qsa_indexer_indirect");
+                            return 3;
+                        }
+                    }
+                }
+            }
+
             // 4E-1c: FILL(weights) + LIGHTNING_INDEXER -> 1 kernel (-10 launches/step)
             if (node->op == GGML_OP_FILL &&
                 ggml_node_get_use_count(cgraph, i) == 1 &&
@@ -6303,6 +6347,29 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
 #ifdef GGML_USE_HIP
+        // WS-18C: keep k_storage view and pool_cells alive across GET_ROWS+RESHAPE+FILL+LIGHTNING_INDEXER (decode ne[2] <= 8 only)
+        if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS && i + 3 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+            cgraph->nodes[i + 2]->op == GGML_OP_FILL &&
+            cgraph->nodes[i + 3]->op == GGML_OP_LIGHTNING_INDEXER) {
+            static const bool en_qsa_idx_indirect_opt = []() {
+                const char * s = std::getenv("GGML_RDNA3_FUSE_QSA_INDEXER_Q5_0");
+                return !s || s[0] != '0';
+            }();
+            if (en_qsa_idx_indirect_opt) {
+                ggml_tensor * gr_n = cgraph->nodes[i];
+                ggml_tensor * li_n = cgraph->nodes[i + 3];
+                if (cgraph->nodes[i + 1]->src[0] == gr_n &&
+                    li_n->src[1] == cgraph->nodes[i + 1] && li_n->src[2] == cgraph->nodes[i + 2] &&
+                    gr_n->src[0] && gr_n->src[1] && li_n->src[0] &&
+                    li_n->src[0]->ne[0] == 128 && li_n->src[0]->ne[1] == 4 &&
+                    li_n->src[0]->ne[2] >= 1 && li_n->src[0]->ne[2] <= 8) {
+                    params->add_alloc_dep(params->user_data, gr_n->src[0], li_n);
+                    params->add_alloc_dep(params->user_data, gr_n->src[1], li_n);
+                }
+            }
+        }
+
         // WS-4c1: keep router_x alive until topk_moe outputs finish, and pre-allocate atomic counter outside HIP graph capture
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes &&
             cgraph->nodes[i]->type == GGML_TYPE_F32 &&

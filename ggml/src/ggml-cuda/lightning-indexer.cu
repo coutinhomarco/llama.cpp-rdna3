@@ -329,9 +329,47 @@ static __global__ void lightning_indexer_kernel_vec(
 }
 
 #ifdef GGML_USE_HIP
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, ggml_type TYPE_K, int NQ>
-static __global__ void lightning_indexer_kernel_qsa_rows(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+// Exact 0-ULP Q5_0 dequantizer using 2-byte-aligned nontemporal loads (eliminates L2/IC pollution).
+static __device__ __forceinline__ void dequantize_q5_0_nt_f4(const void * __restrict__ vx, float4 & dst, const int i0) {
+    const block_q5_0 * x = (const block_q5_0 *) vx;
+    const int ib    =  i0 / QK5_0;
+    const int idq   =  i0 % QK5_0;
+    const int iqs   =  i0 % (QK5_0 / 2);
+    const int shift = (i0 % QK5_0) / (QK5_0 / 2);
+
+    const uint16_t * p16 = (const uint16_t *) &x[ib];
+    const uint16_t d_bits = __builtin_nontemporal_load(p16 + 0);
+    const uint16_t qh_lo  = __builtin_nontemporal_load(p16 + 1);
+    const uint16_t qh_hi  = __builtin_nontemporal_load(p16 + 2);
+    const uint32_t qh     = (uint32_t) qh_lo | ((uint32_t) qh_hi << 16);
+
+    const int iqs2 = iqs >> 1;
+    const uint16_t qs_lo  = __builtin_nontemporal_load(p16 + 3 + iqs2);
+    const uint16_t qs_hi  = __builtin_nontemporal_load(p16 + 4 + iqs2);
+    uint32_t q            = ((uint32_t) qs_lo | ((uint32_t) qs_hi << 16)) >> (4 * shift);
+    q &= 0x0F0F0F0Fu;
+    q |= ((qh >> (idq + 0)) & 1u) <<  4;
+    q |= ((qh >> (idq + 1)) & 1u) << 12;
+    q |= ((qh >> (idq + 2)) & 1u) << 20;
+    q |= ((qh >> (idq + 3)) & 1u) << 28;
+
+    union { uint16_t u; half h; } du;
+    du.u = d_bits;
+    const float d = __half2float(du.h);
+
+    dst.x = d * (float) ((int) ((q >>  0) & 0x1Fu) - 16);
+    dst.y = d * (float) ((int) ((q >>  8) & 0x1Fu) - 16);
+    dst.z = d * (float) ((int) ((q >> 16) & 0x1Fu) - 16);
+    dst.w = d * (float) ((int) ((q >> 24) & 0x1Fu) - 16);
+}
+
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, ggml_type TYPE_K, int NQ, bool CONST_W = false, bool INDIRECT_K = false>
+static __global__ __launch_bounds__(WARPS_PER_BLOCK * 32, 4) void lightning_indexer_kernel_qsa_rows(
+        const float * __restrict__ Q,
+        const char  * __restrict__ K,
+        const float * __restrict__ W,
+        const half  * __restrict__ M,
+        float       * __restrict__ dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -339,8 +377,10 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float const_w = 0.0f) {
-    GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
+        float const_w = 0.0f,
+        const int32_t * __restrict__ k_idxs = nullptr,
+        size_t k_row_stride = 0) {
+    GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2, k_idxs, k_row_stride);
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
     const int i_stream = blockIdx.z;
     const int i_warp   = threadIdx.y;
@@ -350,7 +390,6 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
     const int start_kv = start_kv_block + i_warp * K_VECS_PER_WARP;
 
     // Phase 4F: Fast block-level skip when all K_VECS_PER_BLOCK pools are masked (-INFINITY) across all NQ queries
-    // Makes larger KV/kpool padding buckets (e.g. 1024 tokens / 256 pools) zero-cost on masked tail blocks.
     __shared__ int s_any_live;
     if (tid == 0) {
         s_any_live = 0;
@@ -387,60 +426,69 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
         return;
     }
 
-    // Load NQ queries (4 heads each) and weights into registers
+    // Load NQ queries (4 heads each) into registers; only allocate w_reg when !CONST_W (saves 16 VGPRs for NQ=4)
     float4 q_reg[NQ][4];
-    float  w_reg[NQ][4];
+    float  w_reg[CONST_W ? 1 : NQ][CONST_W ? 1 : 4];
 #pragma unroll
     for (int b = 0; b < NQ; ++b) {
-        const char  * qb = (const char  *) Q + b * nbq2 + i_stream * nbq3;
-        const float * wb = W ? (const float *) ((const char *) W + b * nbw1 + i_stream * nbw3) : nullptr;
+        const char * qb = (const char *) Q + b * nbq2 + i_stream * nbq3;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             q_reg[b][h] = *(const float4 *) (qb + h * nbq1 + i_lane * sizeof(float4));
-            w_reg[b][h] = wb ? wb[h] : const_w;
         }
-    }
-
-    // Load & dequantize K once for all NQ queries
-    float4 k_reg_f[K_VECS_PER_WARP];
-    if constexpr (TYPE_K == GGML_TYPE_F32) {
+        if constexpr (!CONST_W) {
+            const float * wb = W ? (const float *) ((const char *) W + b * nbw1 + i_stream * nbw3) : nullptr;
 #pragma unroll
-        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            const int i_kv = start_kv + k;
-            k_reg_f[k] = (i_kv < n_kv)
-                ? ((const float4 *) ((const char *) K + i_kv * nbk2 + i_stream * nbk3))[i_lane]
-                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        }
-    } else {
-        constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
-#pragma unroll
-        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            const int i_kv = start_kv + k;
-            if (i_kv < n_kv) {
-                dequantize_k((const void *) ((const char *) K + i_kv * nbk2 + i_stream * nbk3), &k_reg_f[k], i_lane * 4);
-            } else {
-                k_reg_f[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int h = 0; h < 4; ++h) {
+                w_reg[b][h] = wb ? wb[h] : const_w;
             }
         }
     }
 
     __shared__ float dst_shared[NQ][K_VECS_PER_BLOCK];
 
-#pragma unroll
-    for (int b = 0; b < NQ; ++b) {
-#pragma unroll
-        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            ggml_cuda_mad(s0, q_reg[b][0].x, k_reg_f[k].x); ggml_cuda_mad(s0, q_reg[b][0].y, k_reg_f[k].y);
-            ggml_cuda_mad(s0, q_reg[b][0].z, k_reg_f[k].z); ggml_cuda_mad(s0, q_reg[b][0].w, k_reg_f[k].w);
-            ggml_cuda_mad(s1, q_reg[b][1].x, k_reg_f[k].x); ggml_cuda_mad(s1, q_reg[b][1].y, k_reg_f[k].y);
-            ggml_cuda_mad(s1, q_reg[b][1].z, k_reg_f[k].z); ggml_cuda_mad(s1, q_reg[b][1].w, k_reg_f[k].w);
-            ggml_cuda_mad(s2, q_reg[b][2].x, k_reg_f[k].x); ggml_cuda_mad(s2, q_reg[b][2].y, k_reg_f[k].y);
-            ggml_cuda_mad(s2, q_reg[b][2].z, k_reg_f[k].z); ggml_cuda_mad(s2, q_reg[b][2].w, k_reg_f[k].w);
-            ggml_cuda_mad(s3, q_reg[b][3].x, k_reg_f[k].x); ggml_cuda_mad(s3, q_reg[b][3].y, k_reg_f[k].y);
-            ggml_cuda_mad(s3, q_reg[b][3].z, k_reg_f[k].z); ggml_cuda_mad(s3, q_reg[b][3].w, k_reg_f[k].w);
+    // Stream K one vector at a time (k outer, b inner): keeps live VGPRs <= 96 (16 waves/SIMD32, 0 B spill)
+    // while still loading & dequantizing each K row only once across all NQ queries.
+#pragma unroll 1
+    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+        const int i_kv = start_kv + k;
+        float4 k_vec = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i_kv < n_kv) {
+            const char * k_row_ptr;
+            if constexpr (INDIRECT_K) {
+                const int64_t row = (int64_t) k_idxs[i_kv];
+                k_row_ptr = K + row * k_row_stride;
+            } else {
+                k_row_ptr = K + (size_t) i_kv * nbk2 + (size_t) i_stream * nbk3;
+            }
 
-            // Scatter-reduce 4 heads across Wave32 in 6 shuffles (xor 16, 8, 4, 2, 1)
+            if constexpr (TYPE_K == GGML_TYPE_F32) {
+                const float * kf = (const float *) k_row_ptr + i_lane * 4;
+                k_vec.x = __builtin_nontemporal_load(kf + 0);
+                k_vec.y = __builtin_nontemporal_load(kf + 1);
+                k_vec.z = __builtin_nontemporal_load(kf + 2);
+                k_vec.w = __builtin_nontemporal_load(kf + 3);
+            } else if constexpr (TYPE_K == GGML_TYPE_Q5_0) {
+                dequantize_q5_0_nt_f4(k_row_ptr, k_vec, i_lane * 4);
+            } else {
+                constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                dequantize_k(k_row_ptr, &k_vec, i_lane * 4);
+            }
+        }
+
+#pragma unroll
+        for (int b = 0; b < NQ; ++b) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            ggml_cuda_mad(s0, q_reg[b][0].x, k_vec.x); ggml_cuda_mad(s0, q_reg[b][0].y, k_vec.y);
+            ggml_cuda_mad(s0, q_reg[b][0].z, k_vec.z); ggml_cuda_mad(s0, q_reg[b][0].w, k_vec.w);
+            ggml_cuda_mad(s1, q_reg[b][1].x, k_vec.x); ggml_cuda_mad(s1, q_reg[b][1].y, k_vec.y);
+            ggml_cuda_mad(s1, q_reg[b][1].z, k_vec.z); ggml_cuda_mad(s1, q_reg[b][1].w, k_vec.w);
+            ggml_cuda_mad(s2, q_reg[b][2].x, k_vec.x); ggml_cuda_mad(s2, q_reg[b][2].y, k_vec.y);
+            ggml_cuda_mad(s2, q_reg[b][2].z, k_vec.z); ggml_cuda_mad(s2, q_reg[b][2].w, k_vec.w);
+            ggml_cuda_mad(s3, q_reg[b][3].x, k_vec.x); ggml_cuda_mad(s3, q_reg[b][3].y, k_vec.y);
+            ggml_cuda_mad(s3, q_reg[b][3].z, k_vec.z); ggml_cuda_mad(s3, q_reg[b][3].w, k_vec.w);
+
+            // Scatter-reduce 4 heads across Wave32 in 6 shuffles (xor 16, 8, 4, 2, 1) — identical order for 0-ULP parity
             const bool b16 = (i_lane & 16) != 0;
             const float x01 = __shfl_xor(b16 ? s0 : s1, 16);
             const float x23 = __shfl_xor(b16 ? s2 : s3, 16);
@@ -458,10 +506,17 @@ static __global__ void lightning_indexer_kernel_qsa_rows(
             const float h3 = __shfl(sa, 24);
             if (i_lane == 0) {
                 float sc = 0.0f;
-                sc += (sa > 0.0f ? sa : 0.0f) * w_reg[b][0];
-                sc += (h1 > 0.0f ? h1 : 0.0f) * w_reg[b][1];
-                sc += (h2 > 0.0f ? h2 : 0.0f) * w_reg[b][2];
-                sc += (h3 > 0.0f ? h3 : 0.0f) * w_reg[b][3];
+                if constexpr (CONST_W) {
+                    sc += (sa > 0.0f ? sa : 0.0f) * const_w;
+                    sc += (h1 > 0.0f ? h1 : 0.0f) * const_w;
+                    sc += (h2 > 0.0f ? h2 : 0.0f) * const_w;
+                    sc += (h3 > 0.0f ? h3 : 0.0f) * const_w;
+                } else {
+                    sc += (sa > 0.0f ? sa : 0.0f) * w_reg[b][0];
+                    sc += (h1 > 0.0f ? h1 : 0.0f) * w_reg[b][1];
+                    sc += (h2 > 0.0f ? h2 : 0.0f) * w_reg[b][2];
+                    sc += (h3 > 0.0f ? h3 : 0.0f) * w_reg[b][3];
+                }
                 dst_shared[b][i_warp * K_VECS_PER_WARP + k] = sc;
             }
         }
@@ -950,7 +1005,13 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
 }
 
 #ifdef GGML_USE_HIP
-bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float const_w) {
+template <bool INDIRECT_K>
+static bool ggml_cuda_lightning_indexer_const_w_impl(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const ggml_tensor * k_src,
+        const ggml_tensor * k_idxs,
+        float const_w) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
@@ -959,6 +1020,14 @@ bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_t
     if (!GGML_CUDA_CC_IS_RDNA3_0(cc) || q->ne[0] != 128 || q->ne[1] != 4 ||
         q->ne[2] < 1 || q->ne[2] > 8 || q->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16) {
         return false;
+    }
+    if constexpr (INDIRECT_K) {
+        if (!k_src || !k_idxs || k_src->ne[0] != 128 || k_src->ne[2] != 1 || k_src->ne[3] != 1 ||
+            k_idxs->type != GGML_TYPE_I32 || k_idxs->ne[0] != k->ne[2] ||
+            k_idxs->ne[1] != 1 || k_idxs->ne[2] != 1 || k_idxs->ne[3] != 1 ||
+            !ggml_is_contiguous(k_idxs) || q->ne[3] != 1) {
+            return false;
+        }
     }
     GGML_TENSOR_LOCALS(int64_t, neq, q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q, nb)
@@ -969,6 +1038,11 @@ bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_t
     GGML_TENSOR_LOCALS(size_t,  nbm, m, nb)
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
     GGML_UNUSED_VARS(neq0, neq1, nek0, nek1, nek3, nem0, nem1, nem2, nbq0, nbk0, nbw0, nbm0, nb0);
+
+    const ggml_type k_type    = INDIRECT_K ? k_src->type : k->type;
+    const char    * k_data    = (const char *) (INDIRECT_K ? k_src->data : k->data);
+    const int32_t * k_idx_ptr = INDIRECT_K ? (const int32_t *) k_idxs->data : nullptr;
+    const size_t    k_rstride = INDIRECT_K ? k_src->nb[1] : 0;
 
     const int64_t n_stream = neq3;
     const int64_t n_batch  = neq2;
@@ -986,15 +1060,15 @@ bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_t
         float       * dst_ptr = (float       *) ((char       *) dst->data + b0 * nb1);
         auto launch_nq = [&](auto nq_tag) -> bool {
             constexpr int NQ = decltype(nq_tag)::value;
-            switch (k->type) {
-                case GGML_TYPE_F16:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F16,  NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_Q4_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_Q4_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_1, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_Q5_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_Q5_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_1, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_Q8_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q8_0, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_BF16: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_BF16, NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
-                case GGML_TYPE_F32:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F32,  NQ><<<grid, block, 0, ctx.stream()>>>(q_ptr, (const char *)k->data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w); return true;
+            switch (k_type) {
+                case GGML_TYPE_F16:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F16,  NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_Q4_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_0, NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_Q4_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q4_1, NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_Q5_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_Q5_1: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_1, NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_Q8_0: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q8_0, NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_BF16: lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_BF16, NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
+                case GGML_TYPE_F32:  lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_F32,  NQ, true, INDIRECT_K><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride); return true;
                 default: return false;
             }
         };
@@ -1005,5 +1079,18 @@ bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_t
         if (!ok) return false;
     }
     return true;
+}
+
+bool ggml_cuda_lightning_indexer_const_w(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float const_w) {
+    return ggml_cuda_lightning_indexer_const_w_impl<false>(ctx, dst, nullptr, nullptr, const_w);
+}
+
+bool ggml_cuda_lightning_indexer_const_w_indirect(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const ggml_tensor * k_src,
+        const ggml_tensor * k_idxs,
+        float const_w) {
+    return ggml_cuda_lightning_indexer_const_w_impl<true>(ctx, dst, k_src, k_idxs, const_w);
 }
 #endif
