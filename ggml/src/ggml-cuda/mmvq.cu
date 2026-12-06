@@ -2376,3 +2376,349 @@ void ggml_cuda_op_mul_mat_vec_q(
 
     GGML_UNUSED_VARS(src1, dst, src1_ddf_i, src1_ncols, src1_padded_row_size);
 }
+
+#ifdef GGML_USE_HIP
+// Phase 4D-1: Fused HC down-projection Q8_0 (8192 -> 260) + SCALE(0.25) + VIEW(256) + SiLU
+// Eliminates rdna3_scale_silu_q8_256 (80 launches/step) with 0-ULP match to mul_mat_vec_q + scale_silu.
+template <int ncols_dst>
+static __global__ __launch_bounds__(128, 4) void rdna3_hc_down_scale_silu_q8_0(
+        const void       * __restrict__ w,
+        const block_q8_1 * __restrict__ y,
+        float            * __restrict__ scale_dst,
+        float            * __restrict__ silu_dst,
+        const int stride_row_x,
+        const int stride_col_y,
+        const int64_t sd1,
+        const float scale) {
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
+    const int warp = threadIdx.y; // 0..3
+
+    const int kbx0 = lane >> 2;         // 0..7
+    const int iqs  = (lane & 3) * 2;    // 0, 2, 4, 6
+
+    float tmp[ncols_dst][1] = {};
+    for (int kbx = warp * 8; kbx < stride_row_x; kbx += 32) {
+        vec_dot_q8_0_q8_1_batched<ncols_dst, 1>(
+            w, y, kbx + kbx0, stride_col_y, row * stride_row_x + kbx + kbx0, iqs, 0, tmp);
+    }
+
+    __shared__ float smem[3][ncols_dst][32];
+    if (warp > 0) {
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            smem[warp - 1][c][lane] = tmp[c][0];
+        }
+    }
+    __syncthreads();
+    if (warp > 0) {
+        return;
+    }
+
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        float v = tmp[c][0];
+        v += smem[0][c][lane];
+        v += smem[1][c][lane];
+        v += smem[2][c][lane];
+        v = warp_reduce_sum<32, true>(v);
+        if (lane == 0) {
+            const float val = v * scale;
+            scale_dst[(int64_t) c * sd1 + row] = val;
+            if (row < 256) {
+                silu_dst[(int64_t) c * 256 + row] = val / (1.0f + expf(-val));
+            }
+        }
+    }
+}
+
+bool ggml_cuda_op_rdna3_hc_down_scale_silu_q8_0(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w, const ggml_tensor * x,
+        ggml_tensor * scale_dst, ggml_tensor * silu_dst, float scale) {
+    const int64_t ne00      = w->ne[0];
+    const int64_t nrows     = w->ne[1];
+    const int64_t ncols_dst = x->ne[1];
+    if (w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
+        scale_dst->type != GGML_TYPE_F32 || silu_dst->type != GGML_TYPE_F32 ||
+        (ne00 % 1024) != 0 || nrows < 256 || nrows > 512 ||
+        ncols_dst < 1 || ncols_dst > MMVQ_MAX_BATCH_SIZE ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(scale_dst) || !ggml_is_contiguous(silu_dst) ||
+        x->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const int64_t ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+    const int stride_row_x    = (int) (ne00 / QK8_0);
+    const int stride_col_y    = (int) (ne10_padded / QK8_1);
+    const size_t q8_bytes     = size_t(ncols_dst) * size_t(stride_col_y) * sizeof(block_q8_1);
+    cudaStream_t stream       = ctx.stream();
+
+    ggml_cuda_pool_alloc<char> owned(ctx.pool());
+    const block_q8_1 * y_ptr = nullptr;
+    if (ctx.rdna3_cache.enabled) {
+        if (char * hit = ctx.rdna3_cache.lookup(x->data, ne00, ncols_dst, x->nb[1], uint8_t(0))) {
+            y_ptr = reinterpret_cast<const block_q8_1 *>(hit);
+        }
+    }
+    if (y_ptr == nullptr) {
+        owned.alloc(q8_bytes);
+        quantize_row_q8_1_cuda(
+            x->data, x->type, owned.get(),
+            ne00, x->nb[1] / sizeof(float), 1, 1,
+            ne10_padded, ncols_dst, 1, 1, stream);
+        y_ptr = reinterpret_cast<const block_q8_1 *>(owned.get());
+    }
+
+    if (ctx.rdna3_cache.enabled) {
+        ctx.rdna3_cache.invalidate_range(scale_dst->data, ggml_nbytes(scale_dst));
+        ctx.rdna3_cache.invalidate_range(silu_dst->data, ggml_nbytes(silu_dst));
+    }
+
+    const dim3 grid((uint32_t) nrows, 1, 1);
+    const dim3 block(32, 4, 1);
+    const int64_t sd1 = scale_dst->nb[1] / sizeof(float);
+    auto launch = [&](auto tag) {
+        constexpr int NC = decltype(tag)::value;
+        rdna3_hc_down_scale_silu_q8_0<NC><<<grid, block, 0, stream>>>(
+            w->data, y_ptr,
+            static_cast<float *>(scale_dst->data),
+            static_cast<float *>(silu_dst->data),
+            stride_row_x, stride_col_y, sd1, scale);
+    };
+    switch (ncols_dst) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
+    return true;
+}
+
+// Phase 4D-2: Fused HC up-projection Q6_K (256 -> 8192) + DSV4_HC_PRE_GATED + Q8/MMQ/Q8_EXACT cache
+// 1024 threads (32 warps = 64 half-warps) per block x 64 blocks = 2048 waves;
+// coalesced hc_norm prefetch into LDS in parallel with lo_silu Q8_1 quantization; 2 Q6_K rows/half-warp.
+template <int ncols_dst, bool emit_q8, bool emit_mmq, bool emit_q8_exact>
+static __global__ __launch_bounds__(1024, 1) void rdna3_hc_up_pre_q6_K(
+        const void  * __restrict__ w_up,
+        const float * __restrict__ lo_silu,
+        const float * __restrict__ hc_norm,
+        float       * __restrict__ dst,
+        const int64_t lo_s1,
+        const int64_t xn_s1,
+        const int64_t xn_s2,
+        const int64_t dst_s1,
+        const float   scale,
+        block_q8_1  * __restrict__ q8_out,
+        int4        * __restrict__ mmq_q8_out,
+        block_q8_1  * __restrict__ q8_exact_out) {
+    const int tid     = threadIdx.x; // 0..1023
+    const int warp    = tid >> 5;    // 0..31
+    const int lane    = tid & 31;    // 0..31
+    const int i0_base = blockIdx.x * 32;
+
+    __shared__ block_q8_1 smem_y[ncols_dst][8];
+    __shared__ float      smem_w[ncols_dst][4][32];
+
+    // Step 1: Warps 0..7 quantize lo_silu [256, ncols_dst] into smem_y (0-ULP match to rdna3_scale_silu_q8_256)
+    if (warp < 8) {
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const float yv   = lo_silu[(int64_t) c * lo_s1 + tid];
+            const float amax = warp_reduce_max<32>(fabsf(yv));
+            const float qsum = warp_reduce_sum<32>(yv);
+            const float d    = amax / 127.0f;
+            const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            smem_y[c][warp].qs[lane] = (int8_t) lrintf(yv * inv);
+            if (lane == 0) {
+                smem_y[c][warp].ds = make_half2(__float2half(d), __float2half(qsum));
+            }
+        }
+    }
+    __syncthreads();
+
+    // Step 2: 64 half-warps cover all (32 i0s x 2 h-pairs) = only 2 Q6_K rows per half-warp!
+    const int hw       = tid >> 4; // 0..63
+    const int lane16   = tid & 15; // 0..15
+    const int i0_local = hw & 31;  // 0..31
+    const int h_pair   = hw >> 5;  // 0 or 1
+    const int i0       = i0_base + i0_local;
+    const int iqs      = lane16 * 2;
+
+#pragma unroll
+    for (int hp = 0; hp < 2; ++hp) {
+        const int h = h_pair * 2 + hp;
+        float tmp[ncols_dst][1] = {};
+        if constexpr (ncols_dst == 1) {
+            tmp[0][0] = vec_dot_q6_K_q8_1(w_up, &smem_y[0][0], i0 + h * 2048, iqs);
+        } else {
+            vec_dot_q6_K_q8_1_batched<ncols_dst, 1>(
+                w_up, &smem_y[0][0], 0, 8, i0 + h * 2048, iqs, 0, tmp);
+        }
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const float g = warp_reduce_sum<16>(tmp[c][0]);
+            if (lane16 == 0) {
+                smem_w[c][h][i0_local] = 1.0f / (1.0f + expf(-g));
+            }
+        }
+    }
+    __syncthreads();
+
+    // Step 3: Exact 0-ULP FMA reduction over h=0..3 (matches dsv4_hc_pre_f32) + store dst + emit Q8/Q8_EXACT/MMQ
+    if (warp < ncols_dst) {
+        const int it = warp;
+        const int i0_out = i0_base + lane;
+        float sum = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float xv = hc_norm[i0_out + (int64_t) h * xn_s1 + (int64_t) it * xn_s2];
+            sum += xv * smem_w[it][h][lane];
+        }
+        const float out_val = scale * sum;
+        dst[(int64_t) it * dst_s1 + i0_out] = out_val;
+
+        float amax = 0.0f;
+        if constexpr (emit_q8 || emit_mmq || emit_q8_exact) {
+            amax = warp_reduce_max<32>(fabsf(out_val));
+        }
+
+        if constexpr (emit_q8) {
+            const float qsum = warp_reduce_sum<32>(out_val);
+            const float d    = amax / 127.0f;
+            const int8_t q   = (amax > 0.0f) ? (int8_t) lrintf(out_val * (127.0f / amax)) : 0;
+            const int64_t blk_idx = (int64_t) it * 64 + (i0_out >> 5);
+            q8_out[blk_idx].qs[lane] = q;
+            if (lane == 0) {
+                q8_out[blk_idx].ds = make_half2(__float2half(d), __float2half(qsum));
+            }
+        } else {
+            GGML_UNUSED(q8_out);
+        }
+
+        if constexpr (emit_q8_exact) {
+            const float d  = amax / 127.0f;
+            const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(out_val / d);
+            const int qsum = warp_reduce_sum<32, true>((int) q);
+            const int64_t blk_idx = (int64_t) it * 64 + (i0_out >> 5);
+            q8_exact_out[blk_idx].qs[lane] = q;
+            if (lane == 0) {
+                q8_exact_out[blk_idx].ds = make_half2(d, d * qsum);
+            }
+        } else {
+            GGML_UNUSED(q8_exact_out);
+        }
+
+        if constexpr (emit_mmq) {
+            const int s = (i0_out & 255) >> 5;
+            const int64_t unit = i0_out >> 8;
+            int4 * yg = mmq_q8_out + unit * MMQ_FEW_WMMA_Q8_1_INT4;
+            const float d_inv = (amax == 0.0f) ? 0.0f : (127.0f / amax);
+            const int8_t qm   = (int8_t) roundf(out_val * d_inv);
+            const float dm    = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
+            const float sum_m = dm * float(warp_reduce_sum<32>((int) qm));
+            ((int8_t *) yg)[(s * MMQ_FEW_WMMA_NCOLS + it) * 32 + lane] = qm;
+            if (lane == 0) {
+                int * ds = (int *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + (it & 1)) * 8 + (it >> 1);
+                *(half2 *) ds = make_half2(dm, sum_m);
+            }
+            if (it == 0) {
+                for (int g = ncols_dst; g < MMQ_FEW_WMMA_NCOLS; ++g) {
+                    ((int8_t *) yg)[(s * MMQ_FEW_WMMA_NCOLS + g) * 32 + lane] = 0;
+                    if (lane == 0) {
+                        int * ds = (int *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + (g & 1)) * 8 + (g >> 1);
+                        *ds = 0;
+                    }
+                }
+            }
+        } else {
+            GGML_UNUSED(mmq_q8_out);
+        }
+    }
+}
+
+template <int ncols_dst>
+static void rdna3_launch_hc_up_pre_q6_K(
+        const void * w_up, const float * lo_silu, const float * hc_norm, float * dst,
+        int64_t lo_s1, int64_t xn_s1, int64_t xn_s2, int64_t dst_s1, float scale,
+        block_q8_1 * q8_out, int4 * mmq_q8_out, block_q8_1 * q8_exact_out, cudaStream_t stream) {
+    const dim3 grid(64, 1, 1);
+    const dim3 block(1024, 1, 1);
+    auto k = (q8_out && mmq_q8_out && q8_exact_out) ? rdna3_hc_up_pre_q6_K<ncols_dst, true, true, true>
+           : (q8_out && mmq_q8_out)                 ? rdna3_hc_up_pre_q6_K<ncols_dst, true, true, false>
+           : (q8_out && q8_exact_out)               ? rdna3_hc_up_pre_q6_K<ncols_dst, true, false, true>
+           : (q8_out)                               ? rdna3_hc_up_pre_q6_K<ncols_dst, true, false, false>
+                                                    : rdna3_hc_up_pre_q6_K<ncols_dst, false, false, false>;
+    k<<<grid, block, 0, stream>>>(
+        w_up, lo_silu, hc_norm, dst,
+        lo_s1, xn_s1, xn_s2, dst_s1, scale,
+        q8_out, mmq_q8_out, q8_exact_out);
+}
+
+bool ggml_cuda_op_rdna3_hc_up_pre_q6_K(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w, const ggml_tensor * lo_silu,
+        const ggml_tensor * hc_norm, ggml_tensor * dst, float scale) {
+    const int64_t ncols_dst = lo_silu->ne[1];
+    if (w->type != GGML_TYPE_Q6_K || w->ne[0] != 256 || w->ne[1] != 8192 ||
+        lo_silu->type != GGML_TYPE_F32 || lo_silu->ne[0] != 256 ||
+        hc_norm->type != GGML_TYPE_F32 || hc_norm->ne[0] != 2048 || hc_norm->ne[1] != 4 || hc_norm->ne[2] != ncols_dst ||
+        dst->type != GGML_TYPE_F32 || dst->ne[0] != 2048 || dst->ne[1] != ncols_dst ||
+        ncols_dst < 1 || ncols_dst > MMVQ_MAX_BATCH_SIZE ||
+        !ggml_is_contiguous(w) || lo_silu->nb[0] != sizeof(float) ||
+        hc_norm->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || dst->nb[1] != 2048 * sizeof(float)) {
+        return false;
+    }
+
+    static const bool rdna3_gdn_mmq_norm = []() {
+        const char * s = std::getenv("GGML_RDNA3_GDN_MMQ_NORM");
+        return s && s[0] != '0';
+    }();
+    static const bool rdna3_moe_fuse_q8 = []() {
+        const char * s = std::getenv("GGML_RDNA3_MOE_FUSE_Q8");
+        return s && s[0] != '0';
+    }();
+
+    block_q8_1 * q8_out       = nullptr;
+    block_q8_1 * q8_exact_out = nullptr;
+    int4       * mmq_q8_out   = nullptr;
+    if (ctx.rdna3_cache.enabled) {
+        ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+        const size_t q8_bytes = size_t(ncols_dst) * 64 * sizeof(block_q8_1);
+        q8_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
+            dst->data, ggml_nbytes(dst), 2048, ncols_dst, dst->nb[1], uint8_t(0), q8_bytes));
+        if (rdna3_moe_fuse_q8) {
+            q8_exact_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
+                dst->data, ggml_nbytes(dst), 2048, ncols_dst, dst->nb[1], uint8_t(3), q8_bytes));
+        }
+        if (rdna3_gdn_mmq_norm && ncols_dst >= 2) {
+            const size_t mmq_bytes = size_t(2048 / QK_K) * MMQ_FEW_WMMA_Q8_1_INT4 * sizeof(int4);
+            mmq_q8_out = reinterpret_cast<int4 *>(ctx.rdna3_cache.allocate(
+                dst->data, ggml_nbytes(dst), 2048, ncols_dst, dst->nb[1], uint8_t(2), mmq_bytes));
+        }
+    }
+
+    const int64_t lo_s1  = lo_silu->nb[1] / sizeof(float);
+    const int64_t xn_s1  = hc_norm->nb[1] / sizeof(float);
+    const int64_t xn_s2  = hc_norm->nb[2] / sizeof(float);
+    const int64_t dst_s1 = dst->nb[1] / sizeof(float);
+    cudaStream_t stream  = ctx.stream();
+    switch (ncols_dst) {
+        case 1: rdna3_launch_hc_up_pre_q6_K<1>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 2: rdna3_launch_hc_up_pre_q6_K<2>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 3: rdna3_launch_hc_up_pre_q6_K<3>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 4: rdna3_launch_hc_up_pre_q6_K<4>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 5: rdna3_launch_hc_up_pre_q6_K<5>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 6: rdna3_launch_hc_up_pre_q6_K<6>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 7: rdna3_launch_hc_up_pre_q6_K<7>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        case 8: rdna3_launch_hc_up_pre_q6_K<8>(w->data, (const float *)lo_silu->data, (const float *)hc_norm->data, (float *)dst->data, lo_s1, xn_s1, xn_s2, dst_s1, scale, q8_out, mmq_q8_out, q8_exact_out, stream); break;
+        default: return false;
+    }
+    return true;
+}
+#endif

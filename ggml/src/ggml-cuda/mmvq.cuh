@@ -16,3 +16,15 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
+
+#ifdef GGML_USE_HIP
+bool ggml_cuda_op_rdna3_hc_down_scale_silu_q8_0(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * w, const ggml_tensor * x,
+    ggml_tensor * scale_dst, ggml_tensor * silu_dst, float scale);
+
+bool ggml_cuda_op_rdna3_hc_up_pre_q6_K(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * w, const ggml_tensor * lo_silu,
+    const ggml_tensor * hc_norm, ggml_tensor * dst, float scale);
+#endif
