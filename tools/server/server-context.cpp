@@ -3889,8 +3889,13 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
+                        const llama_tokens * spec_prompt_ptr = &slot.spec_prompt;
                         if (common_speculative_needs_prompt(spec.get())) {
-                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            if (const llama_tokens * zc = slot.prompt.tokens.get_text_tokens_ptr()) {
+                                spec_prompt_ptr = zc;
+                            } else {
+                                slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            }
                         } else {
                             slot.spec_prompt.clear();
                         }
@@ -3902,7 +3907,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ spec_prompt_ptr,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,

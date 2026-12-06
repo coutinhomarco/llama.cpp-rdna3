@@ -2644,6 +2644,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         const size_t n = mod.get_n();
 
+        if (sinfo.i_last > cur_len) {
+            sinfo.i_last = 0;
+        }
+
         // add new ngrams in chunks
         if (sinfo.i_last + 32 < cur_len) {
             for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
@@ -2653,13 +2657,18 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        const int n_max = dparams.n_max >= 0 ? std::min(params.n_max, dparams.n_max) : params.n_max;
+        if (n_max < params.n_min || n_max <= 0) {
+            return;
+        }
+
+        result.resize(n + n_max);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < n_max; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
@@ -3554,7 +3563,11 @@ bool common_speculative_needs_prompt(const common_speculative * spec) {
         return false;
     }
     for (const auto & impl : spec->impls) {
-        if (impl && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
+        if (impl &&
+            impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH &&
+            impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 &&
+            impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+            impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR &&
             impl->type != COMMON_SPECULATIVE_TYPE_NONE) {
             return true;
         }

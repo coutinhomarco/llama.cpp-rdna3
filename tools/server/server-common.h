@@ -252,6 +252,11 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // zero-copy pointer to text tokens when no media chunks are present (WS-19A)
+    const llama_tokens * get_text_tokens_ptr() const {
+        return has_mtmd ? nullptr : &tokens;
+    }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
