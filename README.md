@@ -1,3 +1,39 @@
+# llama.cpp (RDNA3 `gfx1100` Custom-Kernel Fork)
+
+> **Fork Notice:** This is an AMD **RDNA3 (`gfx1100` — Radeon RX 7900 XT / XTX)** optimized fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (base `59b716523`, branch `rdna3-opt`, tag `v19-rdna3`).
+>
+> All custom kernels are opt-in via `GGML_RDNA3_*` environment variables, verified for **0 B VGPR register spill** (`llvm-readobj --notes`), **0-ULP greedy bit-exactness**, and **zero VRAM-to-GTT spill** inside 20 GiB VRAM through 128K context. Full write-ups, profiling traces, `DFlash2` on-policy post-training scripts, and launchers live in [**`coutinhomarco/rdna3-customkernel`**](https://github.com/coutinhomarco/rdna3-customkernel).
+
+### Headline Benchmarks (`AMD Radeon RX 7900 XT 20 GB`, ROCm/HIP 7.x, HIP Graphs, `K=q5_0 / V=q4_0`)
+
+| Model & Speculative Stack | Context | Stock ROCm/HIP | **This Fork (`rdna3-opt`)** | Step Latency | Peak VRAM / GTT |
+|---|---:|---:|---:|---:|---:|
+| **Qwen4-35B-A3B** (`UD-IQ3_S`) + `DFlash2-Q6_K-v2` (`K=3`) | `0K` (64K ctx) | `66.0 t/s` *(plain)* / `92.6` *(MTP)* | **`257.4 t/s`** avg · **`300.0 t/s`** reasoning | `11.85 ms` | `19.31 GiB` / `115 MiB` |
+| **Qwen4-35B-A3B** (`UD-IQ3_S`) + `DFlash2-Q6_K-v3` (`K=3`) | `63.3K` (64K ctx) | `56.2 t/s` *(W6)* | **`248.0 t/s`** avg · `3,039 t/s` prefill | `12.23 ms` | `19.39 GiB` / `136 MiB` |
+| **Qwen4-35B-A3B** (`UD-IQ3_S`) + `DFlash2-Q6_K-v3` (`K=3`) | `120.0K` (128K ctx) | `41.3 t/s` *(W6)* | **`234.8 t/s`** avg *(peak `242.0`, tool `+ngram`: `251.1`)* | `12.26 ms` | `19.98 GiB` / `136 MiB` |
+| **Qwen4-35B-A3B** (`UD-IQ3_S`) + `DFlash2-Q6_K-v3` (`K=3`) | Held-out Agent (`12`) | `204.9 t/s` *(W18 `v2`)* | **`221.2 t/s`** (`AL 2.57 → 2.74`, `10/12` wins) | `12.32 ms` | `19.39 GiB` / `136 MiB` |
+
+### Key RDNA3 (`gfx1100`) Additions (Waves 1–19, 43 Commits)
+- **Dispatch & Fusion (`2,459 → ~1,048` GPU ops/cycle):** Fused GDN (`conv_prep+silu+L2norm`, `norm+sigmoid+MMQ-Q8`), MoE (`256`-WG atomic last-block router+TopK, fused SwiGLU-Q8, inline `moe_red+shgate+hc_post`), 80× Hyper-Connections (`hc_down_scale_silu_q8`, 1024-thread DPP `hc_up_pre_q6_K`), and `DFlash2` (`conv_k2+add+norm+q8`, post-TopK lattice packer, `VocabTrim=98304`, `attn_mix.cur` tap).
+- **Long-Context QSA Knee Elimination (`0 → 120K`):** Indirect non-temporal `Q5_0` `lightning_indexer` (`95 VGPR`, `-154 MB/step`), persistent device `kpool` + `32 B` analytic range mask (`O(1)` host inputs), multi-WG atomic last-block compact Top-K, and indirect-`kv_rows` GQA=8 `Q5_0/Q4_0` sparse FlashAttention (`84 VGPR`, `3,190 → 468 µs`, `2.86e-8` vs FP64).
+- **HIP Graph & Speculative Runtime:** 32-slot LRU HIP Graph pool (`GGML_CUDA_GRAPH_CHUNK_SIZE=512`, `0` eager fallbacks / `0` mid-gen rebuilds), 2-stage GPU greedy argmax (`3.97 MB → 16 B` D2H), pinned H2D + batched D2D scatter (`29 → 3`), zero-VRAM batched HIP checkpoints (`322 → 0` sync D2H, `-122 ms`), shared target/draft compute scratch arena, and zero-copy `ngram-mod,draft-dflash2` prompt chaining (`WS-19A`).
+
+### Build & Run on RX 7900 XT / XTX (`gfx1100`)
+
+```bash
+cmake -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_HIP=ON \
+  -DGGML_HIP_GRAPHS=ON \
+  -DGPU_TARGETS=gfx1100 \
+  -DGGML_CUDA_FA_QUANTS="f16-f16;q4_0-q4_0;q5_0-q4_0;q5_1-q4_0;q8_0-q8_0;bf16-bf16;f8_e4m3-f8_e4m3"
+cmake --build build --target llama-server -j$(nproc)
+```
+
+For the complete `GGML_RDNA3_*` environment flag set and ready-to-use 64K/128K launcher (`llm-hip-qwen4-64`), see [`coutinhomarco/rdna3-customkernel`](https://github.com/coutinhomarco/rdna3-customkernel) and [`docs/ENV_FLAGS.md`](https://github.com/coutinhomarco/rdna3-customkernel/blob/main/docs/ENV_FLAGS.md). Omit `GGML_RDNA3_*` flags to fall back to stock `llama.cpp` behavior.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
