@@ -479,6 +479,13 @@ private:
     llm_graph_result_ptr   gf_res_embd_row;
     bool                   gf_res_embd_row_active = false;
 
+    // WS-20C: Lazy per-B decode-verify (sched, gf_res) pool for B in {3, 5, 6}
+    // (B=4 uses default sched/gf_res_prev[1]) so adaptive-K switching avoids 2.5-3.8 ms CPU rebuilds.
+    std::array<ggml_backend_sched_ptr, 3> sched_adaptive_b;
+    std::array<llm_graph_result_ptr,   3> gf_res_adaptive_b;
+    std::array<bool,                   3> gf_res_adaptive_b_active = { false, false, false };
+    ggml_backend_sched_t                  active_sched_last        = nullptr;
+
     // On-GPU greedy argmax fast-path
     bool                     greedy_argmax_only  = false;
     bool                     logits_argmax_valid = false;

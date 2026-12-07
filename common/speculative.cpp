@@ -1728,6 +1728,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
+            std::vector<float>   pos_conf;
+
+            static const int adaptive_k_mode = []() {
+                const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K");
+                return s ? std::atoi(s) : 0;
+            }();
+            static const int adaptive_k_min = []() {
+                const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K_MIN");
+                return s ? std::max(1, std::atoi(s)) : 2;
+            }();
+            static const float adaptive_k_temp = []() {
+                const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K_TEMP");
+                return s ? std::max(0.05f, std::strtof(s, nullptr)) : 1.5f;
+            }();
+            static const float adaptive_k_slope = []() {
+                const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K_SLOPE");
+                return s ? std::strtof(s, nullptr) : 0.076f;
+            }();
+            const bool use_adaptive_k = (adaptive_k_mode > 0) && (n_block_tokens - 1 > adaptive_k_min);
+            if (use_adaptive_k) {
+                pos_conf.reserve(n_block_tokens - 1);
+            }
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1751,6 +1773,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
                     }
+                }
+                if (use_adaptive_k) {
+                    const float t_cal = sample ? temp : adaptive_k_temp;
+                    float sum_cal = 0.0f;
+                    const float s_max = scores[predecessor];
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        sum_cal += std::exp((scores[k] - s_max) / t_cal);
+                    }
+                    pos_conf.push_back(1.0f / sum_cal);
                 }
                 if (sample) {
                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
@@ -1777,6 +1808,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            if (use_adaptive_k && (int32_t) result.size() > adaptive_k_min) {
+                // WS-20C: Pick k* in [k_min, m] maximizing expected throughput E[L_k] / cost_rel(k)
+                const int32_t m = (int32_t) result.size();
+                const int32_t k_lo = std::min(adaptive_k_min, m);
+                float cum_p = 1.0f;
+                float exp_l = 1.0f;
+                int32_t best_k = k_lo;
+                float best_rate = -1.0f;
+                for (int32_t k = 1; k <= m; ++k) {
+                    cum_p *= pos_conf[k - 1];
+                    exp_l += cum_p;
+                    if (k >= k_lo) {
+                        const float cost_rel = std::max(0.5f, 1.0f + adaptive_k_slope * (float) (k - 3));
+                        const float rate = exp_l / cost_rel;
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            best_k = k;
+                        }
+                    }
+                }
+                if (best_k < m) {
+                    result.resize((size_t) best_k);
+                    if (sample && dp.result_q && (int32_t) dp.result_q->size() > best_k) {
+                        dp.result_q->resize((size_t) best_k);
+                    }
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -2657,7 +2716,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        const int n_max = dparams.n_max >= 0 ? std::min(params.n_max, dparams.n_max) : params.n_max;
+        static const int adaptive_k_ngram = []() {
+            const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K");
+            return s ? std::atoi(s) : 0;
+        }();
+        const int eff_n_max = (adaptive_k_ngram > 0 && n >= 12) ? std::max(params.n_max, 5) : params.n_max;
+        const int n_max = dparams.n_max >= 0 ? std::min(eff_n_max, dparams.n_max) : eff_n_max;
         if (n_max < params.n_min || n_max <= 0) {
             return;
         }

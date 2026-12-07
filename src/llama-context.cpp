@@ -446,6 +446,9 @@ llama_context::llama_context(
             res = std::make_unique<llm_graph_result>(max_nodes);
         }
         gf_res_embd_row = std::make_unique<llm_graph_result>(max_nodes);
+        for (auto & res : gf_res_adaptive_b) {
+            res = std::make_unique<llm_graph_result>(max_nodes);
+        }
     }
 
     if (!hparams.vocab_only) {
@@ -807,6 +810,11 @@ void llama_context::sched_reserve() {
     gf_res_prev_active = nullptr;
     gf_res_embd_row_active = false;
     sched_embd_row.reset();
+    for (size_t si = 0; si < sched_adaptive_b.size(); ++si) {
+        gf_res_adaptive_b_active[si] = false;
+        sched_adaptive_b[si].reset();
+    }
+    active_sched_last = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -817,6 +825,12 @@ void llama_context::sched_reserve() {
     if (gf_res_embd_row) {
         gf_res_embd_row->set_max_nodes(max_nodes);
         gf_res_embd_row->reset();
+    }
+    for (auto & res : gf_res_adaptive_b) {
+        if (res) {
+            res->set_max_nodes(max_nodes);
+            res->reset();
+        }
     }
 
     sched_new({
@@ -1074,6 +1088,12 @@ bool llama_context::memory_update(bool optimize) {
             gf_res_embd_row->reset();
         }
         gf_res_embd_row_active = false;
+        for (size_t si = 0; si < gf_res_adaptive_b.size(); ++si) {
+            if (gf_res_adaptive_b[si]) {
+                gf_res_adaptive_b[si]->reset();
+            }
+            gf_res_adaptive_b_active[si] = false;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1893,6 +1913,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 #endif
 
     const bool use_embd_row_slot = (ubatch.embd_row != nullptr) && supports_embd_row();
+    static const bool adaptive_k_pool = []() {
+        const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K");
+        return s && std::atoi(s) > 0;
+    }();
+    int adaptive_b_idx = -1;
+    if (adaptive_k_pool && !use_embd_row_slot && n_outputs > 0 && model.hparams.n_layer() > 8) {
+        if (ubatch.n_tokens == 3) {
+            adaptive_b_idx = 0;
+        } else if (ubatch.n_tokens == 5) {
+            adaptive_b_idx = 1;
+        } else if (ubatch.n_tokens == 6) {
+            adaptive_b_idx = 2;
+        }
+    }
     ggml_backend_sched_t active_sched = sched.get();
     llm_graph_result * res = nullptr;
 
@@ -1906,6 +1940,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         active_sched = sched_embd_row.get();
         res = gf_res_embd_row.get();
+    } else if (adaptive_b_idx >= 0) {
+        auto & sc = sched_adaptive_b[adaptive_b_idx];
+        if (!sc) {
+            sc.reset(ggml_backend_sched_new(
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+            ggml_backend_sched_set_copy_callback(sc.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(sc.get(), sched_graph_realloc, this);
+        }
+        active_sched = sc.get();
+        res = gf_res_adaptive_b[adaptive_b_idx].get();
     } else {
         res = get_gf_res_prev();
     }
@@ -1918,7 +1963,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 #ifdef SPEC_TIMING_TRACE
     bool spec_reused = false;
 #endif
-    const bool is_active = use_embd_row_slot ? gf_res_embd_row_active : (gf_res_prev_active == res);
+    const bool is_active = use_embd_row_slot
+        ? gf_res_embd_row_active
+        : (adaptive_b_idx >= 0 ? gf_res_adaptive_b_active[adaptive_b_idx] : (gf_res_prev_active == res));
     if (!graph_reuse_disable && is_active && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -1929,6 +1976,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     } else {
         if (use_embd_row_slot) {
             gf_res_embd_row_active = false;
+        } else if (adaptive_b_idx >= 0) {
+            gf_res_adaptive_b_active[adaptive_b_idx] = false;
         } else {
             gf_res_prev_active = nullptr;
         }
@@ -1957,6 +2006,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         if (use_embd_row_slot) {
             gf_res_embd_row_active = true;
+        } else if (adaptive_b_idx >= 0) {
+            gf_res_adaptive_b_active[adaptive_b_idx] = true;
         } else {
             gf_res_prev_active = res;
         }
@@ -1978,6 +2029,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const int64_t t_ub3 = spec_tr ? ggml_spec_trace_now_ns() : 0;
 #endif
 
+    active_sched_last = active_sched;
     const auto status = graph_compute_with_sched(active_sched, res->get_gf(), ubatch.n_tokens > 1);
 #ifdef SPEC_TIMING_TRACE
     if (spec_tr) {
@@ -2552,9 +2604,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits (or fast-path on-GPU greedy argmax token IDs)
+        ggml_backend_sched_t cur_sched = active_sched_last ? active_sched_last : sched.get();
         auto * t_logits_argmax = res->t_logits_argmax;
         if (greedy_argmax_only && t_logits_argmax && n_outputs > 0) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits_argmax);
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits_argmax);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) logits_argmax.size());
 #ifdef SPEC_TIMING_TRACE
@@ -2570,7 +2623,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 #endif
         } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
@@ -2597,7 +2650,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (embd.data && t_embd_span) {
             output_embd_spans(ubatch, t_embd_span);
         } else if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(cur_sched, t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
             switch (cparams.pooling_type) {
@@ -2667,7 +2720,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(cur_sched, t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
                 const uint32_t n_embd  = hparams.n_embd_out();
@@ -2986,7 +3039,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(active_sched_last ? active_sched_last : sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
@@ -3200,6 +3253,12 @@ ggml_cgraph * llama_context::graph_reserve(
         gf_res_embd_row->reset();
     }
     gf_res_embd_row_active = false;
+    for (size_t si = 0; si < gf_res_adaptive_b.size(); ++si) {
+        if (gf_res_adaptive_b[si]) {
+            gf_res_adaptive_b[si]->reset();
+        }
+        gf_res_adaptive_b_active[si] = false;
+    }
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
