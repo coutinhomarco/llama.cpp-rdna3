@@ -1095,8 +1095,13 @@ static bool ggml_cuda_lightning_indexer_const_w_impl(
     dim3 block(32, WARPS_PER_BLOCK);
     int num_kv_blocks = (int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK);
     dim3 grid(num_kv_blocks, 1, (uint32_t) n_stream);
-    for (int64_t b0 = 0; b0 < n_batch; b0 += 4) {
-        const int chunk = (int) std::min<int64_t>(4, n_batch - b0);
+    static const int rdna3_wide_b6 = []() {
+        const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+        return s ? std::atoi(s) : 1;
+    }();
+    const int64_t max_chunk = (rdna3_wide_b6 > 0 && k_type == GGML_TYPE_Q5_0 && (n_batch == 5 || n_batch == 6)) ? n_batch : 4;
+    for (int64_t b0 = 0; b0 < n_batch; b0 += max_chunk) {
+        const int chunk = (int) std::min<int64_t>(max_chunk, n_batch - b0);
         const float * q_ptr   = (const float *) ((const char *) q->data   + b0 * nbq2);
         const half  * m_ptr   = (const half  *) ((const char *) m->data   + b0 * nbm1);
         float       * dst_ptr = (float       *) ((char       *) dst->data + b0 * nb1);
@@ -1116,6 +1121,16 @@ static bool ggml_cuda_lightning_indexer_const_w_impl(
             }
         };
         auto dispatch_rm = [&](auto rm_tag) -> bool {
+            if (chunk == 5 && k_type == GGML_TYPE_Q5_0) {
+                constexpr bool RM = decltype(rm_tag)::value;
+                lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, 5, true, INDIRECT_K, RM><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride);
+                return true;
+            }
+            if (chunk == 6 && k_type == GGML_TYPE_Q5_0) {
+                constexpr bool RM = decltype(rm_tag)::value;
+                lightning_indexer_kernel_qsa_rows<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, GGML_TYPE_Q5_0, 6, true, INDIRECT_K, RM><<<grid, block, 0, ctx.stream()>>>(q_ptr, k_data, nullptr, m_ptr, dst_ptr, n_stream, chunk, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, const_w, k_idx_ptr, k_rstride);
+                return true;
+            }
             return (chunk == 1) ? launch_nq(std::integral_constant<int, 1>{}, rm_tag)
                  : (chunk == 2) ? launch_nq(std::integral_constant<int, 2>{}, rm_tag)
                  : (chunk == 3) ? launch_nq(std::integral_constant<int, 3>{}, rm_tag)

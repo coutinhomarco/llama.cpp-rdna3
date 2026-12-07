@@ -4453,8 +4453,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // WS-4c1: Fused MoE Router GEMV ([2048, 256] F32) + topk_moe<256> (-40 launches/step)
 #ifdef GGML_USE_HIP
+    static const int rdna3_router_max_b = []() {
+        const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+        return (!s || std::atoi(s) > 0) ? 6 : 4;
+    }();
     if (node->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes &&
-        node->type == GGML_TYPE_F32 && node->ne[0] == 256 && node->ne[1] >= 1 && node->ne[1] <= 4 &&
+        node->type == GGML_TYPE_F32 && node->ne[0] == 256 && node->ne[1] >= 1 && node->ne[1] <= rdna3_router_max_b &&
         node->ne[2] == 1 && node->ne[3] == 1 &&
         node->src[0] && node->src[1] &&
         node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
@@ -6523,9 +6527,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
         // WS-4c1: keep router_x alive until topk_moe outputs finish, and pre-allocate atomic counter outside HIP graph capture
+        static const int rdna3_router_max_b_opt = []() {
+            const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+            return (!s || std::atoi(s) > 0) ? 6 : 4;
+        }();
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 4 < cgraph->n_nodes &&
             cgraph->nodes[i]->type == GGML_TYPE_F32 &&
-            cgraph->nodes[i]->ne[0] == 256 && cgraph->nodes[i]->ne[1] >= 1 && cgraph->nodes[i]->ne[1] <= 4 &&
+            cgraph->nodes[i]->ne[0] == 256 && cgraph->nodes[i]->ne[1] >= 1 && cgraph->nodes[i]->ne[1] <= rdna3_router_max_b_opt &&
             cgraph->nodes[i]->src[0] && cgraph->nodes[i]->src[1] &&
             cgraph->nodes[i]->src[0]->ne[0] == 2048 && cgraph->nodes[i]->src[0]->ne[1] == 256 &&
             (cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX || cgraph->nodes[i + 1]->op == GGML_OP_UNARY) &&

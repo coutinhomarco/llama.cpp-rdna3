@@ -756,8 +756,13 @@ bool ggml_cuda_op_rdna3_moe_router_topk(ggml_backend_cuda_context &     ctx,
         !ggml_is_contiguous(logits)   || !ggml_is_contiguous(weights)) {
         return false;
     }
+    static const int rdna3_wide_b6 = []() {
+        const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+        return s ? std::atoi(s) : 1;
+    }();
+    const int64_t max_rows = (rdna3_wide_b6 > 0) ? 6 : 4;
     if (router_w->ne[0] != 2048 || router_w->ne[1] != 256 || router_w->ne[2] != 1 || router_w->ne[3] != 1 ||
-        router_x->ne[0] != 2048 || router_x->ne[1] < 1    || router_x->ne[1] > 4  || router_x->ne[2] != 1 || router_x->ne[3] != 1 ||
+        router_x->ne[0] != 2048 || router_x->ne[1] < 1    || router_x->ne[1] > max_rows || router_x->ne[2] != 1 || router_x->ne[3] != 1 ||
         logits->ne[0]   != 256  || logits->ne[1] != router_x->ne[1] ||
         ids->nb[1] / ggml_type_size(ids->type) != 256) {
         return false;
@@ -812,6 +817,8 @@ bool ggml_cuda_op_rdna3_moe_router_topk(ggml_backend_cuda_context &     ctx,
         case 2: rdna3_moe_router_topk_256<2><<<256, 256, 0, stream>>>(w_d, x_d, log_d, wt_d, id_d, counter, n_expert_used, clamp_val, scale_val, config); break;
         case 3: rdna3_moe_router_topk_256<3><<<256, 256, 0, stream>>>(w_d, x_d, log_d, wt_d, id_d, counter, n_expert_used, clamp_val, scale_val, config); break;
         case 4: rdna3_moe_router_topk_256<4><<<256, 256, 0, stream>>>(w_d, x_d, log_d, wt_d, id_d, counter, n_expert_used, clamp_val, scale_val, config); break;
+        case 5: rdna3_moe_router_topk_256<5><<<256, 256, 0, stream>>>(w_d, x_d, log_d, wt_d, id_d, counter, n_expert_used, clamp_val, scale_val, config); break;
+        case 6: rdna3_moe_router_topk_256<6><<<256, 256, 0, stream>>>(w_d, x_d, log_d, wt_d, id_d, counter, n_expert_used, clamp_val, scale_val, config); break;
         default: return false;
     }
     return true;

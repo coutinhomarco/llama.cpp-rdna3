@@ -1325,10 +1325,20 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
         }
     }
     if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX 7900 XTX (gfx1100)
+#ifdef GGML_USE_HIP
+        static const int rdna3_wide_b6 = []() {
+            const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+            return s ? std::atoi(s) : 1;
+        }();
+#endif
         switch (type) {
             case GGML_TYPE_Q4_K:   return make_int2(2, 16);
             case GGML_TYPE_Q5_K:   return make_int2(2, 16);
+#ifdef GGML_USE_HIP
+            case GGML_TYPE_Q6_K:   return make_int2(rdna3_wide_b6 > 0 ? 7 : 5, 16);
+#else
             case GGML_TYPE_Q6_K:   return make_int2(5, 16);
+#endif
             case GGML_TYPE_IQ4_NL: return make_int2(5, 16);
             default:               return make_int2(0,  0);
         }
