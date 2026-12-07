@@ -2479,6 +2479,10 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_conv_silu_l2norm_128(
     }
 }
 
+static thread_local const ggml_cgraph *      rdna3_def_gdn_gates_cg   = nullptr;
+static thread_local const ggml_tensor *      rdna3_def_gdn_gates_node = nullptr;
+static thread_local ggml_cuda_gdn_fused_gates rdna3_def_gdn_gates_fg  = {};
+
 // Package 3B-2: Fused GDN Decay Gates (ADD dt + SOFTPLUS + MUL ssm_a) + (SIGMOID beta)
 // Eliminates 60 launches/step across 30 GDN layers.
 static __global__ __launch_bounds__(256) void rdna3_gdn_decay_gates_f32(
@@ -3063,6 +3067,50 @@ static int ggml_cuda_try_fuse_gdn_decay_gates(ggml_backend_cuda_context * cuda_c
     if (ggml_cuda_tensors_overlap(mul_n, ba) || ggml_cuda_tensors_overlap(sig_n, ba) ||
         ggml_cuda_tensors_overlap(mul_n, sig_n)) {
         return 0;
+    }
+
+    static const int rdna3_gdn_w32 = []() {
+        const char * s = std::getenv("GGML_RDNA3_GDN_W32_FUSED");
+        return s ? std::atoi(s) : 1;
+    }();
+    if (rdna3_gdn_w32 > 0 && nt >= 1 && nt <= 8) {
+        // Defer decay_gates into the downstream GGML_OP_GATED_DELTA_NET (-30 launches/step)
+        const int max_j = std::min(cgraph->n_nodes - 1, i + 48);
+        for (int j = i + 6; j <= max_j; ++j) {
+            const ggml_tensor * gdn_n = cgraph->nodes[j];
+            if (gdn_n->op == GGML_OP_GATED_DELTA_NET && gdn_n->src[2] && gdn_n->src[2]->ne[0] == 128 &&
+                gdn_n->src[2]->ne[1] == H && gdn_n->src[2]->ne[2] == nt && gdn_n->src[2]->ne[3] == 1 &&
+                gdn_n->src[3] && gdn_n->src[4] == sig_n) {
+                const ggml_tensor * g_src = gdn_n->src[3];
+                if (g_src->op == GGML_OP_RESHAPE) {
+                    g_src = g_src->src[0];
+                }
+                if (g_src == mul_n) {
+                    bool safe = true;
+                    for (int k = i + 6; k < j && safe; ++k) {
+                        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k]) &&
+                            ggml_cuda_tensors_overlap(cgraph->nodes[k], ba)) {
+                            safe = false;
+                        }
+                    }
+                    if (safe) {
+                        rdna3_def_gdn_gates_cg   = cgraph;
+                        rdna3_def_gdn_gates_node = gdn_n;
+                        rdna3_def_gdn_gates_fg   = {
+                            static_cast<const float *>(ba->data),
+                            static_cast<const float *>(ssm_dt->data),
+                            static_cast<const float *>(ssm_a->data),
+                            (int64_t) (ba->nb[1] / sizeof(float)),
+                            (int64_t) (view_a->view_offs / sizeof(float)),
+                            (int64_t) (view_b->view_offs / sizeof(float)),
+                        };
+                        rdna3_fusion_hit("WS20A_defer_gdn_decay_gates");
+                        return 5;
+                    }
+                }
+                break;
+            }
+        }
     }
 
     const int64_t total = H * nt;
@@ -4373,6 +4421,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
+#ifdef GGML_USE_HIP
+            if (rdna3_def_gdn_gates_cg == cgraph && rdna3_def_gdn_gates_node == node) {
+                fused_state_cpy.fg = rdna3_def_gdn_gates_fg;
+                rdna3_def_gdn_gates_node = nullptr;
+                rdna3_fusion_hit("WS20A_gdn_scan_fused_gates");
+            }
+#endif
 #ifdef GGML_CUDA_DEBUG
             GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
                           __func__, node->name, nodes_to_skip);
@@ -6494,6 +6549,22 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                         add_alloc_deps(i + 1, i + 1 + n_ops);
                     }
                 }
+            }
+        }
+        // WS-20A: keep ba alive until GATED_DELTA_NET when deferring decay_gates inline
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET &&
+            cgraph->nodes[i]->src[2] && cgraph->nodes[i]->src[2]->ne[0] == 128 &&
+            cgraph->nodes[i]->src[2]->ne[2] >= 1 && cgraph->nodes[i]->src[2]->ne[2] <= 8 &&
+            cgraph->nodes[i]->src[4] && cgraph->nodes[i]->src[4]->op == GGML_OP_UNARY &&
+            cgraph->nodes[i]->src[4]->src[0] && cgraph->nodes[i]->src[4]->src[0]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i]->src[4]->src[0]->src[0]) {
+            static const int en_gdn_w32_opt = []() {
+                const char * s = std::getenv("GGML_RDNA3_GDN_W32_FUSED");
+                return s ? std::atoi(s) : 1;
+            }();
+            if (en_gdn_w32_opt > 0) {
+                ggml_tensor * ba_n = cgraph->nodes[i]->src[4]->src[0]->src[0];
+                params->add_alloc_dep(params->user_data, ba_n, cgraph->nodes[i]);
             }
         }
 #endif

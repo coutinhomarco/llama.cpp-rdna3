@@ -1,6 +1,15 @@
 #include "common.cuh"
 #include "ggml.h"
 
+struct ggml_cuda_gdn_fused_gates {
+    const float * ba         = nullptr;
+    const float * ssm_dt     = nullptr;
+    const float * ssm_a      = nullptr;
+    int64_t       ba_stride1 = 0;
+    int64_t       alpha_off  = 0;
+    int64_t       beta_off   = 0;
+};
+
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
 struct ggml_cuda_gated_delta_net_fused_cache {
     float * data;        // rollback slot 0
@@ -10,6 +19,9 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     float * in_dst[4] = {};
     int64_t in_nb2[4] = {}; // token stride in elements
     int64_t in_nb3[4] = {}; // seq stride in elements
+
+    // WS-20A: optional inline decay_gates fusion (eliminates 30x rdna3_gdn_decay_gates_f32)
+    ggml_cuda_gdn_fused_gates fg;
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

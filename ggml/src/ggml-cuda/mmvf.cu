@@ -1006,6 +1006,15 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 }
                 return ne11 <= MMVF_MAX_BATCH_SIZE;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
+#ifdef GGML_USE_HIP
+                static const int rdna3_bf16_mmvf = []() {
+                    const char * s = std::getenv("GGML_RDNA3_BF16_MMVF");
+                    return s ? std::atoi(s) : 1;
+                }();
+                if (rdna3_bf16_mmvf > 0 && GGML_CUDA_CC_IS_RDNA3_0(cc) && src0_ne[1] <= 512) {
+                    return ne11 <= 6;
+                }
+#endif
                 if (GGML_CUDA_CC_IS_RDNA(cc) && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
                 }
