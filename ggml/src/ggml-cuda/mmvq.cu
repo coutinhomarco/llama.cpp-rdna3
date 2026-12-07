@@ -1974,6 +1974,51 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
+#if defined(GGML_USE_HIP)
+// WS-20D: Frequency-remapped Q6_K lm_head MMVQ via device-resident int32 vocab LUT (0 extra lm_head VRAM).
+const int32_t * rdna3_get_dflash2_vocab_lut(int64_t expected_len);
+template <int ncols_dst>
+static __global__ __launch_bounds__(64, 4) void rdna3_mmvq_q6k_vocab_lut(
+        const void       * __restrict__ vx,
+        const block_q8_1 * __restrict__ y,
+        const int32_t    * __restrict__ vocab_lut,
+        float            * __restrict__ dst,
+        const int blocks_per_row_x,
+        const int stride_row_x,
+        const int stride_col_y,
+        const int stride_col_dst) {
+    const int out_row = (int) blockIdx.x;
+    const int src_row = vocab_lut[out_row];
+    const int lane    = (int) threadIdx.x; // 0..31
+    const int wave    = (int) threadIdx.y; // 0..1
+    const int tid     = 32 * wave + lane;  // 0..63
+    constexpr int qi_per_vdr      = QI6_K / VDR_Q6_K_Q8_1_MMVQ; // 32 / 2 = 16
+    constexpr int blocks_per_iter = 64 / qi_per_vdr;             // 4
+    const int kqs     = VDR_Q6_K_Q8_1_MMVQ * (tid % qi_per_vdr);
+
+    float tmp[ncols_dst][1] = {{0.0f}};
+    const int kbx_offset = src_row * stride_row_x;
+
+    for (int kbx = tid / qi_per_vdr; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (QK_K / QK8_1);
+        vec_dot_q6_K_q8_1_batched<ncols_dst, 1>(vx, y, kby, stride_col_y, kbx_offset + kbx, kqs, 0, tmp);
+    }
+
+    __shared__ float s_buf[ncols_dst][2];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        const float wsum = warp_reduce_sum<32>(tmp[c][0]);
+        if (lane == 0) {
+            s_buf[c][wave] = wsum;
+        }
+    }
+    __syncthreads();
+    if (wave == 0 && lane < ncols_dst) {
+        dst[(int64_t) lane * stride_col_dst + out_row] = s_buf[lane][0] + s_buf[lane][1];
+    }
+}
+#endif
+
 static void mul_mat_vec_q_switch_type(
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -2364,6 +2409,30 @@ void ggml_cuda_mul_mat_vec_q(
             }
             if (dst_q8_out) {
                 ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+            }
+        }
+    }
+#endif
+
+#ifdef GGML_USE_HIP
+    if (src0->type == GGML_TYPE_Q6_K && !ids &&
+        (!fusion || (!fusion->gate && !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && fusion->dst_scale == 1.0f)) &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+        ncols_dst >= 1 && ncols_dst <= 6 &&
+        strcmp(src0->name, "dflash2_vocab_trim_w") == 0) {
+        if (const int32_t * vocab_lut = rdna3_get_dflash2_vocab_lut(ne01)) {
+            const int blocks_per_row_x = (int) (ne00 / QK_K);
+            const dim3 grid((uint32_t) ne01, 1, 1);
+            const dim3 block(32, 2, 1);
+            const block_q8_1 * y_ptr = reinterpret_cast<const block_q8_1 *>(src1_q8_1_ptr);
+            switch (ncols_dst) {
+                case 1: rdna3_mmvq_q6k_vocab_lut<1><<<grid, block, 0, stream>>>(src0->data, y_ptr, vocab_lut, dst_d, blocks_per_row_x, (int) s01, (int) stride_col_y, (int) stride_col_dst); return;
+                case 2: rdna3_mmvq_q6k_vocab_lut<2><<<grid, block, 0, stream>>>(src0->data, y_ptr, vocab_lut, dst_d, blocks_per_row_x, (int) s01, (int) stride_col_y, (int) stride_col_dst); return;
+                case 3: rdna3_mmvq_q6k_vocab_lut<3><<<grid, block, 0, stream>>>(src0->data, y_ptr, vocab_lut, dst_d, blocks_per_row_x, (int) s01, (int) stride_col_y, (int) stride_col_dst); return;
+                case 4: rdna3_mmvq_q6k_vocab_lut<4><<<grid, block, 0, stream>>>(src0->data, y_ptr, vocab_lut, dst_d, blocks_per_row_x, (int) s01, (int) stride_col_y, (int) stride_col_dst); return;
+                case 5: rdna3_mmvq_q6k_vocab_lut<5><<<grid, block, 0, stream>>>(src0->data, y_ptr, vocab_lut, dst_d, blocks_per_row_x, (int) s01, (int) stride_col_y, (int) stride_col_dst); return;
+                case 6: rdna3_mmvq_q6k_vocab_lut<6><<<grid, block, 0, stream>>>(src0->data, y_ptr, vocab_lut, dst_d, blocks_per_row_x, (int) s01, (int) stride_col_y, (int) stride_col_dst); return;
+                default: break;
             }
         }
     }

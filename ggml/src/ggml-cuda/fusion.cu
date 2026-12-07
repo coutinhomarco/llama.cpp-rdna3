@@ -3607,6 +3607,54 @@ static __device__ __forceinline__ void rdna3_dequant_q6k_lane64(
     v3 = d * (float) sc[6] * (float) ((int8_t) ((ql[32]  >> 4) | (((qh >> 6) & 3) << 4)) - 32);
 }
 
+const int32_t * rdna3_get_dflash2_vocab_lut(int64_t expected_len) {
+    struct lut_cache_t {
+        const int32_t * d_ptr = nullptr;
+        int64_t         len   = 0;
+        bool            init  = false;
+    };
+    static lut_cache_t cache;
+    if (!cache.init) {
+        cache.init = true;
+        const char * path = std::getenv("GGML_RDNA3_DFLASH2_VOCAB_LUT");
+        if (path && path[0] != '\0') {
+            FILE * f = std::fopen(path, "rb");
+            if (f) {
+                std::fseek(f, 0, SEEK_END);
+                const long fsz = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                if (fsz > 0 && (fsz % (long) sizeof(int32_t)) == 0) {
+                    const int64_t n = (int64_t) (fsz / (long) sizeof(int32_t));
+                    std::vector<int32_t> h_lut((size_t) n);
+                    if (std::fread(h_lut.data(), sizeof(int32_t), (size_t) n, f) == (size_t) n) {
+                        bool ok = true;
+                        for (int64_t i = 0; i < n; ++i) {
+                            if (h_lut[i] < 0 || h_lut[i] >= 262144) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            int32_t * d_buf = nullptr;
+                            if (cudaMalloc(&d_buf, (size_t) n * sizeof(int32_t)) == cudaSuccess &&
+                                cudaMemcpy(d_buf, h_lut.data(), (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess) {
+                                cache.d_ptr = d_buf;
+                                cache.len   = n;
+                                GGML_LOG_INFO("[WS-20D] Loaded frequency-remapped DFlash2 VocabTrim LUT: %s (%lld ids, %.2f KiB)\n",
+                                        path, (long long) n, (double) fsz / 1024.0);
+                            } else if (d_buf) {
+                                (void) cudaFree(d_buf);
+                            }
+                        }
+                    }
+                }
+                std::fclose(f);
+            }
+        }
+    }
+    return (cache.d_ptr && cache.len == expected_len) ? cache.d_ptr : nullptr;
+}
+
 static __global__ __launch_bounds__(64) void rdna3_dflash2_post_topk_pack_q6k(
         const int32_t    * __restrict__ candidates,   // [16, n_scored]
         const float      * __restrict__ logits,       // [vocab, n_scored], stride vocab_stride
@@ -3614,6 +3662,7 @@ static __global__ __launch_bounds__(64) void rdna3_dflash2_post_topk_pack_q6k(
         const int32_t    * __restrict__ anchor_ptr,   // [>=1], anchor_ptr[0] = anchor token id
         const block_q6_K * __restrict__ next_w,       // [vocab] (1 block_q6_K per 256-dim row)
         const block_q6_K * __restrict__ prev_w,       // [vocab] (1 block_q6_K per 256-dim row)
+        const int32_t    * __restrict__ vocab_lut,    // optional [vocab_trim] -> target vocab id
         float            * __restrict__ out,          // [n_embd, block_size]
         const int64_t vocab_stride,
         const int64_t gate_stride,
@@ -3636,8 +3685,9 @@ static __global__ __launch_bounds__(64) void rdna3_dflash2_post_topk_pack_q6k(
     }
 
     const int scored_idx = p - pos_offset;
-    const int32_t succ_id = candidates[scored_idx * 16 + j];
-    const float   unary   = logits[(int64_t) scored_idx * vocab_stride + succ_id];
+    const int32_t succ_idx = candidates[scored_idx * 16 + j];
+    const float   unary    = logits[(int64_t) scored_idx * vocab_stride + succ_idx];
+    const int32_t succ_id  = vocab_lut ? vocab_lut[succ_idx] : succ_idx;
 
     const int ip = wave;
     const int il = lane;
@@ -3670,7 +3720,8 @@ static __global__ __launch_bounds__(64) void rdna3_dflash2_post_topk_pack_q6k(
     } else {
         const int prev_scored = (p - 1) - pos_offset;
         for (int i = 0; i < 16; ++i) {
-            const int32_t pred_id = candidates[prev_scored * 16 + i];
+            const int32_t pred_idx = candidates[prev_scored * 16 + i];
+            const int32_t pred_id  = vocab_lut ? vocab_lut[pred_idx] : pred_idx;
             float p0, p1, p2, p3;
             rdna3_dequant_q6k_lane64(prev_w + pred_id, tid, p0, p1, p2, p3);
             float acc = s0 * (p0 * g0) + s1 * (p1 * g1) + s2 * (p2 * g2) + s3 * (p3 * g3);
@@ -3814,6 +3865,7 @@ static int ggml_cuda_try_fuse_dflash2_selector_tail(ggml_backend_cuda_context * 
         return 0;
     }
 
+    const int32_t * vocab_lut = rdna3_get_dflash2_vocab_lut(logits_n->ne[0]);
     rdna3_dflash2_post_topk_pack_q6k<<<dim3(16, (uint32_t) block_size), 64, 0, cuda_ctx->stream()>>>(
         static_cast<const int32_t *>(cand_n->data),
         static_cast<const float *>(logits_n->data),
@@ -3821,6 +3873,7 @@ static int ggml_cuda_try_fuse_dflash2_selector_tail(ggml_backend_cuda_context * 
         static_cast<const int32_t *>(anchor_src->data),
         static_cast<const block_q6_K *>(next_w->data),
         static_cast<const block_q6_K *>(prev_w->data),
+        vocab_lut,
         static_cast<float *>(lattice->data),
         logits_n->nb[1] / sizeof(float),
         gate_n->nb[1] / sizeof(float),

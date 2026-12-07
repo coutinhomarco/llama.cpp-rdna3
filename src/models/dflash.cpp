@@ -564,6 +564,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     }();
     if (vocab_trim > 0 && vocab_trim < output->ne[1] && n_outputs == 0 && !model.d2t && model.dflash_selector_hidden) {
         output = ggml_view_2d(ctx0, output, output->ne[0], vocab_trim, output->nb[1], 0);
+        ggml_set_name(output, "dflash2_vocab_trim_w");
     }
     cur = build_lora_mm(output, cur);
 
