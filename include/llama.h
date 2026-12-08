@@ -1061,6 +1061,13 @@ extern "C" {
                                                int32_t   idx,
                                      struct llama_embd   embd);
 
+    // Attach the original placeholder token id (e.g. <|image_pad|> / <|video_pad|>) to an embedding entry
+    // without switching the batch entry to a token-id lookup.
+    LLAMA_API bool llama_batch_ext_set_embd_token_id(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                           llama_token   id);
+
     // Set the "state" embedding for the token at index idx in the batch
     // "state" here means extra hidden state carried over from a previous stage, e.g.:
     //   - MTP: state from N layers of the target model

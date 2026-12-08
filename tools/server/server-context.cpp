@@ -77,7 +77,8 @@ static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
-        const llama_tokens & draft) {
+        const llama_tokens & draft,
+        const common_sampler_accept_cb & on_accept = nullptr) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
 
     std::vector<llama_token> result;
@@ -86,11 +87,17 @@ static std::vector<llama_token> server_accept_replay(
     for (size_t i = 0; i < draft.size(); ++i) {
         // the token is discarded - the call is what advances the sampler over this position
         common_sampler_sample(smpl, ctx, idxs[i]);
+        if (on_accept) {
+            on_accept(draft[i], common_sampler_get_candidates(smpl, true));
+        }
         common_sampler_accept(smpl, draft[i], true);
         result.push_back(draft[i]);
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    if (on_accept) {
+        on_accept(id, common_sampler_get_candidates(smpl, true));
+    }
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -106,7 +113,8 @@ static std::vector<llama_token> server_sample_and_accept_synth(
         const llama_tokens & draft,
         const std::vector<double> & synth_probs,
         std::mt19937 & rng,
-        bool is_replay) {
+        bool is_replay,
+        const common_sampler_accept_cb & on_accept = nullptr) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(synth_probs.size() >= draft.size());
 
@@ -124,17 +132,26 @@ static std::vector<llama_token> server_sample_and_accept_synth(
             // synthetic draft tokens do not advance grammar or reasoning state
             // the last replay token is from the target and must advance both
             const bool is_replay_target = is_replay && i + 1 == draft.size();
+            if (on_accept) {
+                on_accept(draft[i], common_sampler_get_candidates(smpl, true));
+            }
             common_sampler_accept(smpl, draft[i], is_replay_target);
             result.push_back(draft[i]);
             continue;
         }
 
+        if (on_accept) {
+            on_accept(id, common_sampler_get_candidates(smpl, true));
+        }
         common_sampler_accept(smpl, id, true);
         result.push_back(id);
         return result;
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    if (on_accept) {
+        on_accept(id, common_sampler_get_candidates(smpl, true));
+    }
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -166,6 +183,7 @@ struct server_batch {
         int32_t span_type = 0;
         int32_t attn_scope = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        llama_token embd_token = LLAMA_TOKEN_NULL;
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -196,12 +214,13 @@ struct server_batch {
     }
 
     // embd_in has n_embd values, pos has GGML_MROPE_SECTIONS values
-    bool add_embd(int32_t id_slot, const float * embd_in, const llama_pos * pos, bool output, bool is_prompt) {
+    bool add_embd(int32_t id_slot, const float * embd_in, const llama_pos * pos, bool output, bool is_prompt, llama_token embd_token = LLAMA_TOKEN_NULL) {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
         tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
         tokens.back().i_embd = (int32_t) (embd.size() / n_embd);
+        tokens.back().embd_token = embd_token;
         embd.insert(embd.end(), embd_in, embd_in + n_embd);
         return true;
     }
@@ -260,7 +279,7 @@ struct server_batch {
         for (int32_t i = off; i < off + n_tokens; i++) {
             const auto & t = tokens[i];
             if (t.i_embd >= 0) {
-                view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
+                view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output, t.embd_token);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
@@ -971,7 +990,7 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                         for (int32_t j = 0; j < b->n_pos; ++j) {
                             pos[j] = b->pos[j * b->n_tokens + i];
                         }
-                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
+                        batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false, b->embd_token);
                     }
 
                     return common_speculative_process(data->spec, batch) ? 0 : 1;
@@ -1030,6 +1049,7 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
     const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
     const size_t n_embd   = batch.n_embd;
     const llama_pos pos_0 = slot.prompt.tokens.pos_next();
+    const llama_token embd_token = mtmd_input_chunk_get_token_id(chunk);
 
     for (size_t i = 0; i < n_tokens; i++) {
         const llama_pos p = pos_0 + (llama_pos) i;
@@ -1041,7 +1061,7 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
             pos[2] = rel.x;
             pos[3] = rel.z;
         }
-        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true)) {
+        if (!batch.add_embd(slot.id, embd + i * n_embd, pos, slot.need_embd(), /* is_prompt */ true, embd_token)) {
             return false;
         }
     }
@@ -2139,7 +2159,7 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    bool process_token(completion_token_output & result, server_slot & slot, int n_prompt_tokens = -1) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2189,14 +2209,16 @@ private:
             slot.has_next_token = true;
         }
 
+        const int n_tokens_prefix = n_prompt_tokens >= 0 ? n_prompt_tokens : slot.prompt.n_tokens();
+
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && n_tokens_prefix + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
-                    slot.prompt.n_tokens(), slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
+                    n_tokens_prefix, slot.task->n_tokens(), (int) slot.stats.n_gen, slot.n_ctx);
         }
 
         // check the limits
@@ -5009,6 +5031,38 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            struct spec_post_probs {
+                float prob = 0.0f;
+                std::vector<llama_token_data> top;
+            };
+            std::vector<spec_post_probs> post_probs;
+            const int n_probs_request = slot.task->params.sampling.n_probs;
+            const bool want_post_probs = n_probs_request > 0 && slot.task->params.post_sampling_probs;
+            common_sampler_accept_cb on_accept;
+            if (want_post_probs) {
+                post_probs.reserve(spec_i_batch.size());
+                on_accept = [&](llama_token tok, const llama_token_data_array * cur_p) {
+                    spec_post_probs snap;
+                    if (cur_p != nullptr) {
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].id == tok) {
+                                snap.prob = cur_p->data[k].p;
+                                break;
+                            }
+                        }
+                        const size_t n_top = std::min<size_t>(cur_p->size, n_probs_request);
+                        snap.top.reserve(n_top);
+                        for (size_t k = 0; k < n_top; ++k) {
+                            if (cur_p->data[k].p == 0.0f) {
+                                break;
+                            }
+                            snap.top.push_back(cur_p->data[k]);
+                        }
+                    }
+                    post_probs.push_back(std::move(snap));
+                };
+            }
+
             // verify and try to accept the draft
             {
 #ifdef SPEC_TIMING_TRACE
@@ -5030,13 +5084,13 @@ private:
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay, on_accept);
                 } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, on_accept);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_accept);
                 } else {
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, on_accept);
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
@@ -5119,6 +5173,8 @@ private:
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
+            const int n_prompt_committed = slot.prompt.n_tokens();
+
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
@@ -5131,14 +5187,25 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (want_post_probs) {
+                    GGML_ASSERT(post_probs.size() == ids.size());
+                    result.prob = post_probs[i].prob;
+                    result.probs.reserve(post_probs[i].top.size());
+                    for (const auto & td : post_probs[i].top) {
+                        result.probs.push_back({
+                            td.id,
+                            common_token_to_piece(slot.ctx_tgt, td.id, params_base.special),
+                            td.p
+                        });
+                    }
+                } else if (slot.task->params.sampling.n_probs > 0) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                const int n_prompt_cur = n_prompt_committed - (int) (ids.size() - 1 - i);
+                if (!process_token(result, slot, n_prompt_cur)) {
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();

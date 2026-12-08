@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -1413,7 +1414,11 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+static void oaicompat_content_load_media(
+        json & content,
+        const server_chat_params & opt,
+        std::vector<raw_buffer> & out_files,
+        const std::function<std::string(size_t)> & make_marker = nullptr) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "image_url") {
@@ -1426,7 +1431,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = make_marker ? make_marker(out_files.size() - 1) : std::string(get_media_marker());
             p.erase("image_url");
 
         } else if (type == "input_audio") {
@@ -1441,7 +1446,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = make_marker ? make_marker(out_files.size() - 1) : std::string(get_media_marker());
             p.erase("input_audio");
 
         } else if (type == "input_video" || type == "video_url") {
@@ -1456,7 +1461,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             handle_media(out_files, url, opt.media_path, opt.media_allow_private_urls);
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = make_marker ? make_marker(out_files.size() - 1) : std::string(get_media_marker());
             p.erase("input_video");
             p.erase("video_url");
 
@@ -1562,6 +1567,18 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    const size_t files_start = out_files.size();
+    std::string slot_prefix;
+    const std::string slot_suffix = "__>";
+    size_t n_indexed_media = 0;
+    auto make_slot_marker = [&](size_t file_idx) -> std::string {
+        if (slot_prefix.empty()) {
+            slot_prefix = std::string("<__media_") + random_string() + "_";
+        }
+        n_indexed_media++;
+        return slot_prefix + std::to_string(file_idx - files_start) + slot_suffix;
+    };
+
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1584,7 +1601,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files);
+        oaicompat_content_load_media(content, opt, out_files, make_slot_marker);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1678,7 +1695,94 @@ json oaicompat_chat_params_parse(
     session_params.echo = json_value(body, "echo", false);
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
-    llama_params["prompt"] = out_session.prompt().str();
+    std::string prompt = out_session.prompt().str();
+    if (n_indexed_media > 0) {
+        const std::string canonical_marker = get_media_marker();
+        std::string resolved_prompt;
+        resolved_prompt.reserve(prompt.size());
+        std::vector<size_t> file_order;
+        file_order.reserve(out_files.size());
+        std::vector<size_t> counts(out_files.size(), 0);
+        size_t next_preexisting = 0;
+
+        size_t pos = 0;
+        while (pos < prompt.size()) {
+            const size_t p_slot = prompt.find(slot_prefix, pos);
+            const size_t p_can  = files_start > 0 ? prompt.find(canonical_marker, pos) : std::string::npos;
+            if (p_slot == std::string::npos && p_can == std::string::npos) {
+                resolved_prompt.append(prompt, pos, std::string::npos);
+                break;
+            }
+            if (p_can != std::string::npos && (p_slot == std::string::npos || p_can < p_slot)) {
+                resolved_prompt.append(prompt, pos, p_can - pos);
+                resolved_prompt.append(canonical_marker);
+                if (next_preexisting < files_start) {
+                    file_order.push_back(next_preexisting);
+                    counts[next_preexisting]++;
+                    next_preexisting++;
+                }
+                pos = p_can + canonical_marker.size();
+            } else {
+                resolved_prompt.append(prompt, pos, p_slot - pos);
+                const size_t num_beg = p_slot + slot_prefix.size();
+                const size_t num_end = prompt.find(slot_suffix, num_beg);
+                bool parsed = false;
+                if (num_end != std::string::npos && num_end > num_beg) {
+                    size_t slot_idx = 0;
+                    bool all_digits = true;
+                    for (size_t k = num_beg; k < num_end; ++k) {
+                        const unsigned char c = prompt[k];
+                        if (c < '0' || c > '9') {
+                            all_digits = false;
+                            break;
+                        }
+                        slot_idx = slot_idx * 10 + (c - '0');
+                        if (slot_idx >= n_indexed_media) {
+                            all_digits = false;
+                            break;
+                        }
+                    }
+                    if (all_digits) {
+                        const size_t orig_idx = files_start + slot_idx;
+                        resolved_prompt.append(canonical_marker);
+                        file_order.push_back(orig_idx);
+                        counts[orig_idx]++;
+                        pos = num_end + slot_suffix.size();
+                        parsed = true;
+                    }
+                }
+                if (!parsed) {
+                    resolved_prompt.append(prompt, p_slot, slot_prefix.size());
+                    pos = p_slot + slot_prefix.size();
+                }
+            }
+        }
+
+        std::vector<raw_buffer> orig_files = std::move(out_files);
+        out_files.clear();
+        out_files.reserve(file_order.size());
+        for (const size_t idx : file_order) {
+            if (--counts[idx] == 0) {
+                out_files.push_back(std::move(orig_files[idx]));
+            } else {
+                out_files.push_back(orig_files[idx]);
+            }
+        }
+        prompt = std::move(resolved_prompt);
+
+        for (auto & msg : messages) {
+            if (!msg.contains("content") || !msg.at("content").is_array()) {
+                continue;
+            }
+            for (auto & p : msg.at("content")) {
+                if (json_value(p, "type", std::string()) == "media_marker") {
+                    p["text"] = canonical_marker;
+                }
+            }
+        }
+    }
+
+    llama_params["prompt"] = std::move(prompt);
 
     // Reasoning budget: pass parameters through to sampling layer
     {

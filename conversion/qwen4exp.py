@@ -289,3 +289,13 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        size = self.preprocessor_config.get("size") or {}
+        min_pixels = size.get("shortest_edge", self.preprocessor_config.get("min_pixels"))
+        max_pixels = size.get("longest_edge", self.preprocessor_config.get("max_pixels"))
+        if min_pixels is not None:
+            self.gguf_writer.add_vision_min_pixels(int(min_pixels))
+        if max_pixels is not None:
+            self.gguf_writer.add_vision_max_pixels(int(max_pixels))

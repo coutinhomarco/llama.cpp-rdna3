@@ -1301,17 +1301,20 @@ static void llama_sampler_dist_backend_apply(
     struct ggml_tensor * cumsum = ggml_cumsum(ctx, probs);
     ggml_set_name(cumsum, "dist_cumsum");
 
-    // The uniform tensor has a random value and we subtract this tensor with
-    // the cumsum tensor (the uniform tensor will be broadcasted by ggml_sub).
-    // Recall that each entry in cumsum is the cumulative probability up to that
-    // index so values stay negative while the cumulative total is below the
-    // random value, and become zero/positive once the threshold is crossed.
-    struct ggml_tensor * diff = ggml_sub(ctx, cumsum, inp_uniform);
-    ggml_set_name(diff, "dist_cumsum");
+    // Scale the RNG draw by the actual upper CDF endpoint (matching host sum_cum * rnd)
+    // so FP32 normalization drift cannot put the threshold at or above cumsum[n - 1].
+    struct ggml_tensor * cumsum_last = ggml_view_1d(ctx, cumsum, 1, (cumsum->ne[0] - 1) * cumsum->nb[0]);
+    ggml_set_name(cumsum_last, "dist_cumsum_last");
+
+    struct ggml_tensor * threshold = ggml_mul(ctx, cumsum_last, inp_uniform);
+    ggml_set_name(threshold, "dist_threshold");
+
+    struct ggml_tensor * diff = ggml_sub(ctx, cumsum, threshold);
+    ggml_set_name(diff, "dist_diff");
 
     // The ggml_step function produces a tensor where entries are 1 if the
     // corresponding entry in diff is > 0, and 0 otherwise. So all values up to
-    // the index where the cumulative probability exceeds the random value are 0,
+    // the index where the cumulative probability exceeds the threshold are 0,
     // and all entries after that are 1.
     struct ggml_tensor * mask = ggml_step(ctx, diff);
     ggml_set_name(mask, "dist_mask");
@@ -1321,12 +1324,25 @@ static void llama_sampler_dist_backend_apply(
     struct ggml_tensor * idxf = ggml_sum(ctx, mask);
     ggml_set_name(idxf, "dist_index_f32");
 
-    // Clamp to prevent out-of-bounds access when computing the index.
-    idxf = ggml_clamp(ctx, idxf, 1.0f, mask->ne[0]);
+    // Fall back to argmax(probs) (guaranteed positive mass) instead of blindly
+    // picking index n - 1 when idxf == 0 (no CDF crossing).
+    struct ggml_tensor * has_crossing = ggml_step(ctx, idxf);
+    ggml_set_name(has_crossing, "dist_has_crossing");
 
-    // Use ggml_scale_bias to scale the index value by -1 and then add the size
-    // of the mask to that value so we get the correct index ((-1 * idxf) + n).
-    struct ggml_tensor * idx = ggml_cast(ctx, ggml_scale_bias(ctx, idxf, -1.0f, mask->ne[0]), GGML_TYPE_I32);
+    struct ggml_tensor * no_crossing = ggml_scale_bias(ctx, has_crossing, -1.0f, 1.0f);
+    ggml_set_name(no_crossing, "dist_no_crossing");
+
+    struct ggml_tensor * idxf_clamped = ggml_clamp(ctx, idxf, 1.0f, mask->ne[0]);
+    struct ggml_tensor * cdf_idx = ggml_scale_bias(ctx, idxf_clamped, -1.0f, mask->ne[0]);
+    ggml_set_name(cdf_idx, "dist_cdf_index_f32");
+
+    struct ggml_tensor * fallback_idx = ggml_cast(ctx, ggml_argmax(ctx, probs), GGML_TYPE_F32);
+    ggml_set_name(fallback_idx, "dist_fallback_index_f32");
+
+    struct ggml_tensor * selected_idx = ggml_add(ctx,
+            ggml_mul(ctx, has_crossing, cdf_idx),
+            ggml_mul(ctx, no_crossing, fallback_idx));
+    struct ggml_tensor * idx = ggml_cast(ctx, selected_idx, GGML_TYPE_I32);
     ggml_set_name(idx, "dist_index_i32");
 
     // Map back to original vocab ids if a candidates tensor is available.
@@ -1353,13 +1369,15 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     // std::uniform_real_distribution<float> with same rng will produce
     // different sequences).
     std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    const float rnd_max = std::nextafter(1.0f, 0.0f);
 
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
 
     for (auto * inp_uniform : sctx->inp_uniforms) {
         GGML_ASSERT(inp_uniform != nullptr);
 
-        const float rnd = dist(rng);
+        // Keep narrowed FP32 draw strictly below 1.0f so it never reaches the upper CDF endpoint.
+        const float rnd = std::min(static_cast<float>(dist(rng)), rnd_max);
         ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
 
         if (sctx->backend_transactional) {

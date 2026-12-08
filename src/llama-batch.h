@@ -53,6 +53,7 @@ struct llama_ubatch {
     float        *  embd;       // [n_embd, n_tokens]       | i   | embd
     float        *  embd_state; // [n_embd_state, n_tokens] | i   | hidden state carried over from a previous stage (e.g. MTP)
     int32_t      *  embd_row;   // [n_tokens]               | i   | embd is this row of ctx_other's layer input device buffer
+    llama_token  *  embd_token; // [n_tokens], NULL if none | i   | placeholder token id for embd rows (e.g. PLE media id)
     llama_pos    *  pos;        // [n_tokens*n_pos]         | i   | pos
     int32_t      *  n_seq_id;   // [n_tokens]         | i   | -
     llama_seq_id ** seq_id;     // [n_tokens]         | s   | s0, s1, seq_id
@@ -69,6 +70,7 @@ struct llama_ubatch {
         std::vector<float>          embd;
         std::vector<float>          embd_state;
         std::vector<int32_t>        embd_row;
+        std::vector<llama_token>    embd_token;
         std::vector<int32_t>        embd_state_row; // the state is this row of ctx_state_src's h_nextn device buffer, empty if none
         std::vector<llama_pos>      pos;
         std::vector<int32_t>        n_seq_id;
@@ -128,6 +130,7 @@ struct llama_batch_ext {
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
+        llama_token  embd_token = LLAMA_TOKEN_NULL; // placeholder token id for embd entries (e.g. Qwen4 PLE video/image id)
         bool         has_embd = false; // whether embd_off is set
         size_t       embd_off = 0; // index offset in the embd array
         bool         has_state = false; // whether state_off is set
@@ -165,6 +168,7 @@ struct llama_batch_ext {
 
     bool add_seq(int32_t idx, llama_seq_id seq_id);
     bool set_token_id(int32_t idx, llama_token id);
+    bool set_token_embd_id(int32_t idx, llama_token id);
     bool set_token_embd(int32_t idx, llama_embd embd_in);
     bool set_token_state(int32_t idx, llama_embd state_in);
     bool set_token_embd_row(int32_t idx, int32_t row);
@@ -253,6 +257,7 @@ private:
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them
+    std::vector<llama_token>    embd_token_vec; // optional placeholder token ids for embd rows, empty if none
     std::vector<int32_t>        state_row_vec; // owned state rows built from llama_batch_ext, llama_batch has no slot for them
     std::vector<llama_seq_id>   seq_id_data;  // flat storage for seq_id pointers below
 

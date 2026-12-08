@@ -196,6 +196,25 @@ bool llama_batch_allocr::init(
         }
     }
 
+    bool has_embd_token = false;
+    for (int32_t i = 0; i < n_tok; ++i) {
+        const llama_token etok = batch_inp.tokens[i].embd_token;
+        if (etok != LLAMA_TOKEN_NULL) {
+            if (!batch_inp.tokens[i].has_embd || etok < 0 || etok >= batch_inp.n_vocab) {
+                LLAMA_LOG_ERROR("%s: invalid embd_token[%d] = %d (has_embd=%d)\n",
+                        __func__, i, etok, (int) batch_inp.tokens[i].has_embd);
+                return false;
+            }
+            has_embd_token = true;
+        }
+    }
+    if (has_embd_token) {
+        embd_token_vec.resize(n_tok);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            embd_token_vec[i] = batch_inp.tokens[i].embd_token;
+        }
+    }
+
     //
     // build flat pos array, section-major: pos[j*n_tok + i] = section j of entry i
     // token entry: [p, p, p, 0] (M-RoPE text position)
@@ -398,6 +417,7 @@ bool llama_batch_allocr::init(
             /*.embd         =*/ batch.embd,
             /*.embd_state   =*/ state_vec.empty() ? nullptr : state_vec.data(),
             /*.embd_row     =*/ embd_row_vec.empty() ? nullptr : embd_row_vec.data(),
+            /*.embd_token   =*/ embd_token_vec.empty() ? nullptr : embd_token_vec.data(),
             /*.pos          =*/ batch.pos,
             /*.n_seq_id     =*/ batch.n_seq_id,
             /*.seq_id       =*/ batch.seq_id,
@@ -626,6 +646,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.embd         =*/ nullptr,
         /*.embd_state   =*/ nullptr,
         /*.embd_row     =*/ nullptr,
+        /*.embd_token   =*/ nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
         /*.seq_id       =*/ udata->seq_id.data(),
@@ -944,6 +965,7 @@ void llama_batch_allocr::clear() {
     is_embd_vec .clear();
     state_vec   .clear();
     embd_row_vec.clear();
+    embd_token_vec.clear();
     state_row_vec.clear();
     seq_id_data .clear();
     pos         .clear();
@@ -993,6 +1015,15 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool has_state = !state_vec.empty();
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
+    bool has_etok = false;
+    if (!embd_token_vec.empty()) {
+        for (int32_t idx : idxs) {
+            if (embd_token_vec[idx] != LLAMA_TOKEN_NULL) {
+                has_etok = true;
+                break;
+            }
+        }
+    }
 
     const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
@@ -1002,6 +1033,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->embd      .resize(n_embd_all);
     udata->embd_state.resize(n_state_all);
     udata->embd_row  .resize(has_row ? n_tokens : 0);
+    udata->embd_token.resize(has_etok ? n_tokens : 0);
     udata->embd_state_row.resize(has_srow ? n_tokens : 0);
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
@@ -1038,6 +1070,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         if (has_row) {
             udata->embd_row[i] = embd_row_vec[idxs[i]];
+        }
+
+        if (has_etok) {
+            udata->embd_token[i] = embd_token_vec[idxs[i]];
         }
 
         if (has_srow) {
@@ -1096,6 +1132,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
         /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
         /*.embd_row     =*/ has_row   ? udata->embd_row.data()   : nullptr,
+        /*.embd_token   =*/ has_etok  ? udata->embd_token.data() : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
         /*.seq_id       =*/ udata->seq_id.data(),
@@ -1460,6 +1497,17 @@ bool llama_batch_ext::set_token_embd_row(int32_t idx, int32_t row) {
     return true;
 }
 
+bool llama_batch_ext::set_token_embd_id(int32_t idx, llama_token id) {
+    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+        return false;
+    }
+    if (id != LLAMA_TOKEN_NULL && (id < 0 || id >= n_vocab)) {
+        return false;
+    }
+    tokens[idx].embd_token = id;
+    return true;
+}
+
 bool llama_batch_ext::set_token_state_row(int32_t idx, int32_t row) {
     if (idx < 0 || idx >= (int32_t) tokens.size() || row < 0) {
         return false;
@@ -1576,6 +1624,10 @@ int32_t llama_batch_ext_add_embd_row(llama_batch_ext * batch, llama_seq_id seq_i
         return -2;
     }
     return idx;
+}
+
+bool llama_batch_ext_set_embd_token_id(llama_batch_ext * batch, int32_t idx, llama_token id) {
+    return batch->set_token_embd_id(idx, id);
 }
 
 bool llama_batch_ext_add_seq(llama_batch_ext * batch, int32_t idx, llama_seq_id seq_id) {

@@ -89,6 +89,7 @@ struct decode_embd_batch {
     std::vector<llama_pos> pos_view; // sliced positions of the last get_view()
     std::vector<int8_t>    logits;
     llama_seq_id seq_id = 0;
+    llama_token  embd_token = LLAMA_TOKEN_NULL;
 
     llama_batch_ext_ptr batch; // rendered sub-batch, see render()
 
@@ -151,6 +152,7 @@ struct decode_embd_batch {
             /*pos      =*/ pos_view.data(),
             /*n_pos    =*/ n_pos_per_embd,
             /*seq_id   =*/ seq_id,
+            /*embd_token =*/ embd_token,
         };
     }
 
@@ -171,6 +173,10 @@ struct decode_embd_batch {
                 p[j] = pos[(size_t) j * (size_t) n_tokens + (size_t) i];
             }
             llama_batch_ext_set_pos(batch.get(), idx, p);
+
+            if (embd_token != LLAMA_TOKEN_NULL) {
+                llama_batch_ext_set_embd_token_id(batch.get(), idx, embd_token);
+            }
 
             if (logits[i]) {
                 llama_batch_ext_set_output_logits(batch.get(), idx, true);

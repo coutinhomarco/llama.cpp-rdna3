@@ -1204,8 +1204,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                     ext.tok = ubatch.token[i];
                 } else if (hparams.ple_n_heads > 0) {
                     // embd batch (multimodal input) has no token ids, need to pad it with the correct ID for PLE layers
-                    // TODO @ngxson : check if we can do the same as gemma 3n / gemma 4
-                    ext.tok = hparams.ple_embd_token;
+                    const llama_token embd_tok = (hparams.ple_embd_token != LLAMA_TOKEN_NULL && ubatch.embd_token)
+                        ? ubatch.embd_token[i]
+                        : LLAMA_TOKEN_NULL;
+                    ext.tok = embd_tok != LLAMA_TOKEN_NULL ? embd_tok : hparams.ple_embd_token;
                 }
 
                 cells.ext_set(idx, ext);

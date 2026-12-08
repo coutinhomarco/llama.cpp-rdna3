@@ -1128,6 +1128,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        llama_token  embd_token = LLAMA_TOKEN_NULL;
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1171,7 +1172,7 @@ struct common_batch {
 
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions
-    int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
+    int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output, llama_token embd_token = LLAMA_TOKEN_NULL);
 
     // add an entry whose embedding is row `row` of the layer input device buffer of the context's ctx_other
     // pos points to n_pos positions

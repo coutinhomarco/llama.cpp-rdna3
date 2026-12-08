@@ -49,7 +49,7 @@ std::string mtmd_format(const char * fmt, ...) {
 }
 
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 5
+#define MTMD_SERIALIZATION_VERSION 6
 
 // oldest compat version that can be loaded
 #define MTMD_SERIALIZATION_VERSION_MIN 2
@@ -169,6 +169,7 @@ void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
 void mtmd_image_f32_batch::serialize(mtmd_serialization & ser) const {
     // remember to bump MTMD_SERIALIZATION_VERSION if this is changed
     ser.write(is_audio);
+    ser.write(is_video);
     ser.write<uint64_t>(entries.size());
     for (const auto & entry : entries) {
         entry.serialize(ser);
@@ -176,6 +177,9 @@ void mtmd_image_f32_batch::serialize(mtmd_serialization & ser) const {
 }
 void mtmd_image_f32_batch::deserialize(mtmd_serialization & ser) {
     is_audio = ser.read<bool>();
+    if (ser.version >= 6) {
+        is_video = ser.read<bool>();
+    }
     uint64_t n = ser.read<uint64_t>();
     constexpr size_t min_entry_bytes = sizeof(uint8_t) * 2 + sizeof(int32_t) * 2;
     if (n > (ser.data.size() - ser.read_pos) / min_entry_bytes) {
@@ -312,6 +316,7 @@ struct mtmd_image_tokens {
     }
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
+    llama_token token_id = LLAMA_TOKEN_NULL; // original placeholder token id (e.g. <|image_pad|> vs <|video_pad|>)
 
     // true if one of entries in batch_f32 is a placeholder
     bool is_placeholder() const {
@@ -333,7 +338,8 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS &&
+               batch_f32.is_video == other.batch_f32.is_video && token_id == other.token_id;
     }
 
     mtmd_image_tokens clone() {
@@ -344,7 +350,8 @@ struct mtmd_image_tokens {
             image_idx,
             n_temporal_merge,
             batch_f32.clone(),
-            id
+            id,
+            token_id
         };
     }
 
@@ -356,6 +363,7 @@ struct mtmd_image_tokens {
         ser.write(image_idx);
         ser.write(n_temporal_merge);
         ser.write(id);
+        ser.write((int32_t)token_id);
         batch_f32.serialize(ser);
     }
     void deserialize(mtmd_serialization & ser) {
@@ -369,6 +377,9 @@ struct mtmd_image_tokens {
         image_idx = ser.read<uint32_t>();
         n_temporal_merge = ser.read<uint32_t>();
         id = ser.read<std::string>();
+        if (ser.version >= 6) {
+            token_id = (llama_token)ser.read<int32_t>();
+        }
         batch_f32.deserialize(ser);
     }
 };
@@ -862,6 +873,8 @@ struct mtmd_context {
     std::string aud_end;
     std::string vid_beg; // wraps a whole video (lazy bitmap with is_video)
     std::string vid_end;
+    llama_token tok_img_pad = LLAMA_TOKEN_NULL;
+    llama_token tok_vid_pad = LLAMA_TOKEN_NULL;
 
     // for llava-uhd style models, we need special tokens in-between slices
     // minicpmv calls them "slices", llama 4 calls them "tiles"
@@ -1122,6 +1135,8 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
+                    tok_img_pad = lookup_token("<|image_pad|>");
+                    tok_vid_pad = lookup_token("<|video_pad|>");
                     image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
@@ -2152,6 +2167,7 @@ struct mtmd_tokenizer {
 
                 image_tokens->batch_f32 = std::move(batch_f32);
                 image_tokens->id = bitmaps[0]->id; // optional
+                image_tokens->token_id = image_tokens->batch_f32.is_video ? ctx->tok_vid_pad : ctx->tok_img_pad;
 
                 LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
                 LOG_DBG("image_tokens->ny = %d\n", image_tokens->ny);
@@ -4946,6 +4962,13 @@ const char * mtmd_input_chunk_get_id(const mtmd_input_chunk * chunk) {
         return chunk->tokens_audio->id.c_str();
     }
     return nullptr;
+}
+
+llama_token mtmd_input_chunk_get_token_id(const mtmd_input_chunk * chunk) {
+    if (chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE && chunk->tokens_image) {
+        return chunk->tokens_image->token_id;
+    }
+    return LLAMA_TOKEN_NULL;
 }
 
 mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk) {
