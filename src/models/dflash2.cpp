@@ -118,7 +118,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
 static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
-        ggml_tensor * sel_embd, bool anchor_skipped) {
+        ggml_tensor * sel_embd, ggml_tensor * vocab_lut, bool anchor_skipped) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -142,19 +142,27 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t row_used           = top_k + top_k * top_k;
     GGML_ASSERT(res->t_logits->ne[1] == n_scored_tokens);
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_scored_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_scored_tokens);
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, sel_embd);
+    ggml_tensor * cand_compact = ggml_top_k(ctx0, res->t_logits, top_k);
+    ggml_tensor * logits_rows  = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_scored_tokens);
+    ggml_tensor * unary        = ggml_reshape_2d(ctx0,
+            ggml_get_rows(ctx0, logits_rows, cand_compact), top_k, n_scored_tokens);
+    ggml_tensor * gate         = g.build_lora_mm(model.dflash_selector_hidden, sel_embd);
 
     static const bool fuse_tail = []() {
         const char * s = std::getenv("GGML_RDNA3_FUSE_DRAFT_TAIL");
         return s && s[0] != '0';
     }();
     if (fuse_tail) {
-        ggml_build_forward_expand(g.gf, candidates);
+        ggml_build_forward_expand(g.gf, cand_compact);
         ggml_build_forward_expand(g.gf, gate);
+    }
+
+    ggml_tensor * candidates = cand_compact;
+    if (vocab_lut) {
+        ggml_tensor * cand_1d     = ggml_reshape_1d(ctx0, cand_compact, top_k * n_scored_tokens);
+        ggml_tensor * cand_mapped = ggml_get_rows(ctx0, vocab_lut, cand_1d);
+        ggml_set_name(cand_mapped, "dflash2_cand_mapped");
+        candidates = ggml_reshape_2d(ctx0, cand_mapped, top_k, n_scored_tokens);
     }
 
     // Everything below indexes [.., scored_per_block, n_blocks]: the block
@@ -252,5 +260,5 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     build_logits(cur_pred);
 
-    build_dflash2_selector(*this, model, inp_tokens, do_skip_anchor ? cur_pred : res->t_embd, do_skip_anchor);
+    build_dflash2_selector(*this, model, inp_tokens, do_skip_anchor ? cur_pred : res->t_embd, dflash2_vocab_lut, do_skip_anchor);
 }

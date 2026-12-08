@@ -718,20 +718,6 @@ static __global__ void rdna3_moe_router_topk_256(
     }
 }
 
-static uint32_t * rdna3_router_dev_counters[GGML_CUDA_MAX_DEVICES] = { nullptr };
-
-void ggml_cuda_rdna3_moe_router_topk_init_counter(int device) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return;
-    }
-    if (!rdna3_router_dev_counters[device]) {
-        uint32_t * ptr = nullptr;
-        CUDA_CHECK(cudaMalloc(&ptr, sizeof(uint32_t)));
-        CUDA_CHECK(cudaMemset(ptr, 0, sizeof(uint32_t)));
-        rdna3_router_dev_counters[device] = ptr;
-    }
-}
-
 bool ggml_cuda_op_rdna3_moe_router_topk(ggml_backend_cuda_context &     ctx,
                                         const ggml_tensor *             router_w,
                                         const ggml_tensor *             router_x,
@@ -774,14 +760,13 @@ bool ggml_cuda_op_rdna3_moe_router_topk(ggml_backend_cuda_context &     ctx,
         return false;
     }
 
-    uint32_t * counter = rdna3_router_dev_counters[ctx.device];
+    uint32_t * counter = ctx.rdna3_router_counters[ctx.device][ctx.curr_stream_no];
     if (!counter) {
         hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
         if (hipStreamIsCapturing(ctx.stream(), &cap_status) == hipSuccess && cap_status != hipStreamCaptureStatusNone) {
             return false;
         }
-        ggml_cuda_rdna3_moe_router_topk_init_counter(ctx.device);
-        counter = rdna3_router_dev_counters[ctx.device];
+        counter = ctx.ensure_rdna3_router_counter(ctx.device, ctx.curr_stream_no);
         if (!counter) {
             return false;
         }

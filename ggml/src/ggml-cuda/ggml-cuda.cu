@@ -1040,6 +1040,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #ifdef GGML_USE_HIP
     rdna3_cache.destroy();
     rdna3_qsa_sparse.destroy();
+    destroy_rdna3_router_counters();
 #endif
 }
 
@@ -4006,6 +4007,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3 &&
                     stream_ctx.concurrent_events.empty();
                 cuda_ctx->rdna3_cache.reset(can_cache);
+                cuda_ctx->rdna3_def_gdn_gates.clear();
+                cuda_ctx->rdna3_dflash2_vocab_lut = nullptr;
+                for (int ni = cgraph->n_nodes - 1; ni >= 0; --ni) {
+                    const ggml_tensor * nd = cgraph->nodes[ni];
+                    if (nd && nd->op == GGML_OP_GET_ROWS && nd->src[0] &&
+                        (strcmp(nd->name, "dflash2_cand_mapped") == 0 ||
+                         strcmp(nd->src[0]->name, "dflash2_vocab_lut") == 0)) {
+                        cuda_ctx->rdna3_dflash2_vocab_lut = nd->src[0];
+                        break;
+                    }
+                }
             }
             const auto rdna3_invalidate_node = [&](const ggml_tensor * t) {
                 if (!cuda_ctx->rdna3_cache.enabled || !t || ggml_cuda_is_view_or_noop(t)) {
@@ -4151,6 +4163,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
         if (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
             cuda_ctx->rdna3_qsa_sparse.ensure_allocated(cuda_ctx->device);
+            cuda_ctx->ensure_rdna3_router_counter(cuda_ctx->device, cuda_ctx->curr_stream_no);
         }
     }
 #endif
@@ -4285,6 +4298,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
         if (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
             cuda_ctx->rdna3_qsa_sparse.ensure_allocated(cuda_ctx->device);
+            cuda_ctx->ensure_rdna3_router_counter(cuda_ctx->device, cuda_ctx->curr_stream_no);
         }
     }
 #endif
@@ -4338,6 +4352,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif
 
+#ifdef GGML_USE_HIP
+    cuda_ctx->rdna3_def_gdn_gates.clear();
+    cuda_ctx->rdna3_dflash2_vocab_lut = nullptr;
+#endif
     return GGML_STATUS_SUCCESS;
 }
 

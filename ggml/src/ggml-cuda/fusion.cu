@@ -2479,10 +2479,6 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_conv_silu_l2norm_128(
     }
 }
 
-static thread_local const ggml_cgraph *      rdna3_def_gdn_gates_cg   = nullptr;
-static thread_local const ggml_tensor *      rdna3_def_gdn_gates_node = nullptr;
-static thread_local ggml_cuda_gdn_fused_gates rdna3_def_gdn_gates_fg  = {};
-
 // Package 3B-2: Fused GDN Decay Gates (ADD dt + SOFTPLUS + MUL ssm_a) + (SIGMOID beta)
 // Eliminates 60 launches/step across 30 GDN layers.
 static __global__ __launch_bounds__(256) void rdna3_gdn_decay_gates_f32(
@@ -3073,37 +3069,71 @@ static int ggml_cuda_try_fuse_gdn_decay_gates(ggml_backend_cuda_context * cuda_c
         const char * s = std::getenv("GGML_RDNA3_GDN_W32_FUSED");
         return s ? std::atoi(s) : 1;
     }();
-    if (rdna3_gdn_w32 > 0 && nt >= 1 && nt <= 8) {
+    if (rdna3_gdn_w32 > 0 && nt >= 1 && nt <= 8 &&
+        GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+        (resh_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+        (sig_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
         // Defer decay_gates into the downstream GGML_OP_GATED_DELTA_NET (-30 launches/step)
         const int max_j = std::min(cgraph->n_nodes - 1, i + 48);
         for (int j = i + 6; j <= max_j; ++j) {
             const ggml_tensor * gdn_n = cgraph->nodes[j];
-            if (gdn_n->op == GGML_OP_GATED_DELTA_NET && gdn_n->src[2] && gdn_n->src[2]->ne[0] == 128 &&
-                gdn_n->src[2]->ne[1] == H && gdn_n->src[2]->ne[2] == nt && gdn_n->src[2]->ne[3] == 1 &&
-                gdn_n->src[3] && gdn_n->src[4] == sig_n) {
+            if (gdn_n->op == GGML_OP_GATED_DELTA_NET &&
+                gdn_n->src[0] && gdn_n->src[1] && gdn_n->src[2] && gdn_n->src[3] && gdn_n->src[4] && gdn_n->src[5] &&
+                gdn_n->src[2]->ne[0] == 128 && gdn_n->src[2]->ne[1] == H &&
+                gdn_n->src[2]->ne[2] == nt && gdn_n->src[2]->ne[3] == 1 &&
+                gdn_n->src[3]->ne[0] == 1 && ggml_get_op_params_i32(gdn_n, 0) <= 1 &&
+                gdn_n->src[4] == sig_n) {
                 const ggml_tensor * g_src = gdn_n->src[3];
                 if (g_src->op == GGML_OP_RESHAPE) {
                     g_src = g_src->src[0];
                 }
                 if (g_src == mul_n) {
-                    bool safe = true;
+                    ggml_cuda_gated_delta_net_fused_cache probe_cache;
+                    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, j, probe_cache);
+                    const bool replay_cpy_ok = cache_skip > 0 && probe_cache.in_dst[0] != nullptr;
+                    auto check_only_gdn_uses = [&](auto && self, int prod_idx, int depth) -> bool {
+                        const ggml_tensor * nd = cgraph->nodes[prod_idx];
+                        int counted = 0;
+                        for (int u = prod_idx + 1; u < cgraph->n_nodes; ++u) {
+                            const ggml_tensor * un = cgraph->nodes[u];
+                            int hits = 0;
+                            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                if (un->src[s] == nd) {
+                                    hits++;
+                                }
+                            }
+                            if (hits == 0) {
+                                continue;
+                            }
+                            const bool is_allowed_cpy = replay_cpy_ok && u > j && u <= j + cache_skip && un->op == GGML_OP_CPY;
+                            const bool is_allowed_view = depth < 2 && ggml_cuda_is_view_or_noop(un) &&
+                                (un->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && self(self, u, depth + 1);
+                            if (u != j && !is_allowed_cpy && !is_allowed_view) {
+                                return false;
+                            }
+                            counted += hits;
+                        }
+                        return counted == ggml_node_get_use_count(cgraph, prod_idx);
+                    };
+                    bool safe = check_only_gdn_uses(check_only_gdn_uses, i + 3, 0) &&
+                                check_only_gdn_uses(check_only_gdn_uses, i + 5, 0);
                     for (int k = i + 6; k < j && safe; ++k) {
                         if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k]) &&
-                            ggml_cuda_tensors_overlap(cgraph->nodes[k], ba)) {
+                            (ggml_cuda_tensors_overlap(cgraph->nodes[k], ba) ||
+                             ggml_cuda_tensors_overlap(cgraph->nodes[k], ssm_dt) ||
+                             ggml_cuda_tensors_overlap(cgraph->nodes[k], ssm_a))) {
                             safe = false;
                         }
                     }
                     if (safe) {
-                        rdna3_def_gdn_gates_cg   = cgraph;
-                        rdna3_def_gdn_gates_node = gdn_n;
-                        rdna3_def_gdn_gates_fg   = {
-                            static_cast<const float *>(ba->data),
-                            static_cast<const float *>(ssm_dt->data),
-                            static_cast<const float *>(ssm_a->data),
-                            (int64_t) (ba->nb[1] / sizeof(float)),
-                            (int64_t) (view_a->view_offs / sizeof(float)),
-                            (int64_t) (view_b->view_offs / sizeof(float)),
-                        };
+                        cuda_ctx->rdna3_def_gdn_gates.cg         = cgraph;
+                        cuda_ctx->rdna3_def_gdn_gates.node       = gdn_n;
+                        cuda_ctx->rdna3_def_gdn_gates.ba         = static_cast<const float *>(ba->data);
+                        cuda_ctx->rdna3_def_gdn_gates.ssm_dt     = static_cast<const float *>(ssm_dt->data);
+                        cuda_ctx->rdna3_def_gdn_gates.ssm_a      = static_cast<const float *>(ssm_a->data);
+                        cuda_ctx->rdna3_def_gdn_gates.ba_stride1 = (int64_t) (ba->nb[1] / sizeof(float));
+                        cuda_ctx->rdna3_def_gdn_gates.alpha_off  = (int64_t) (view_a->view_offs / sizeof(float));
+                        cuda_ctx->rdna3_def_gdn_gates.beta_off   = (int64_t) (view_b->view_offs / sizeof(float));
                         rdna3_fusion_hit("WS20A_defer_gdn_decay_gates");
                         return 5;
                     }
@@ -3607,53 +3637,7 @@ static __device__ __forceinline__ void rdna3_dequant_q6k_lane64(
     v3 = d * (float) sc[6] * (float) ((int8_t) ((ql[32]  >> 4) | (((qh >> 6) & 3) << 4)) - 32);
 }
 
-const int32_t * rdna3_get_dflash2_vocab_lut(int64_t expected_len) {
-    struct lut_cache_t {
-        const int32_t * d_ptr = nullptr;
-        int64_t         len   = 0;
-        bool            init  = false;
-    };
-    static lut_cache_t cache;
-    if (!cache.init) {
-        cache.init = true;
-        const char * path = std::getenv("GGML_RDNA3_DFLASH2_VOCAB_LUT");
-        if (path && path[0] != '\0') {
-            FILE * f = std::fopen(path, "rb");
-            if (f) {
-                std::fseek(f, 0, SEEK_END);
-                const long fsz = std::ftell(f);
-                std::fseek(f, 0, SEEK_SET);
-                if (fsz > 0 && (fsz % (long) sizeof(int32_t)) == 0) {
-                    const int64_t n = (int64_t) (fsz / (long) sizeof(int32_t));
-                    std::vector<int32_t> h_lut((size_t) n);
-                    if (std::fread(h_lut.data(), sizeof(int32_t), (size_t) n, f) == (size_t) n) {
-                        bool ok = true;
-                        for (int64_t i = 0; i < n; ++i) {
-                            if (h_lut[i] < 0 || h_lut[i] >= 262144) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if (ok) {
-                            int32_t * d_buf = nullptr;
-                            if (cudaMalloc(&d_buf, (size_t) n * sizeof(int32_t)) == cudaSuccess &&
-                                cudaMemcpy(d_buf, h_lut.data(), (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess) {
-                                cache.d_ptr = d_buf;
-                                cache.len   = n;
-                                GGML_LOG_INFO("[WS-20D] Loaded frequency-remapped DFlash2 VocabTrim LUT: %s (%lld ids, %.2f KiB)\n",
-                                        path, (long long) n, (double) fsz / 1024.0);
-                            } else if (d_buf) {
-                                (void) cudaFree(d_buf);
-                            }
-                        }
-                    }
-                }
-                std::fclose(f);
-            }
-        }
-    }
-    return (cache.d_ptr && cache.len == expected_len) ? cache.d_ptr : nullptr;
-}
+// Phase 4A: Fused DFlash2 post-TopK selector lattice packer (replaces ~32 tail kernels with 1)
 
 static __global__ __launch_bounds__(64) void rdna3_dflash2_post_topk_pack_q6k(
         const int32_t    * __restrict__ candidates,   // [16, n_scored]
@@ -3754,8 +3738,9 @@ static bool rdna3_find_dflash2_tail_inputs(
         const ggml_tensor * & gate_n,
         const ggml_tensor * & anchor_src,
         const ggml_tensor * & next_w,
-        const ggml_tensor * & prev_w) {
-    cand_n = logits_n = gate_n = anchor_src = next_w = prev_w = nullptr;
+        const ggml_tensor * & prev_w,
+        const ggml_tensor * & vocab_lut_t) {
+    cand_n = logits_n = gate_n = anchor_src = next_w = prev_w = vocab_lut_t = nullptr;
     auto in_tail = [&](const ggml_tensor * t) -> bool {
         for (int k = first_idx; k <= last_idx; ++k) {
             if (cgraph->nodes[k] == t) return true;
@@ -3770,6 +3755,9 @@ static bool rdna3_find_dflash2_tail_inputs(
         if (nd->op == GGML_OP_GET_ROWS && nd->src[0]) {
             if (strcmp(nd->src[0]->name, "selector_successor.weight") == 0) {
                 next_w = nd->src[0];
+            } else if (strcmp(nd->name, "dflash2_cand_mapped") == 0 ||
+                       strcmp(nd->src[0]->name, "dflash2_vocab_lut") == 0) {
+                vocab_lut_t = nd->src[0];
             } else if (strcmp(nd->src[0]->name, "selector_predecessor.weight") == 0) {
                 prev_w = nd->src[0];
                 if (nd->ne[1] == 1 && nd->src[1]) {
@@ -3811,8 +3799,8 @@ static int ggml_cuda_try_fuse_dflash2_selector_tail(ggml_backend_cuda_context * 
     }
 
     const ggml_tensor * cand_n = nullptr, * logits_n = nullptr, * gate_n = nullptr;
-    const ggml_tensor * anchor_src = nullptr, * next_w = nullptr, * prev_w = nullptr;
-    if (!rdna3_find_dflash2_tail_inputs(cgraph, i, last, cand_n, logits_n, gate_n, anchor_src, next_w, prev_w)) {
+    const ggml_tensor * anchor_src = nullptr, * next_w = nullptr, * prev_w = nullptr, * vocab_lut_t = nullptr;
+    if (!rdna3_find_dflash2_tail_inputs(cgraph, i, last, cand_n, logits_n, gate_n, anchor_src, next_w, prev_w, vocab_lut_t)) {
         return 0;
     }
     ggml_tensor * lattice = cgraph->nodes[last];
@@ -3865,7 +3853,14 @@ static int ggml_cuda_try_fuse_dflash2_selector_tail(ggml_backend_cuda_context * 
         return 0;
     }
 
-    const int32_t * vocab_lut = rdna3_get_dflash2_vocab_lut(logits_n->ne[0]);
+    if (vocab_lut_t &&
+        (vocab_lut_t->type != GGML_TYPE_I32 || vocab_lut_t->ne[0] != 1 || vocab_lut_t->ne[1] != logits_n->ne[0] ||
+         vocab_lut_t->ne[2] != 1 || vocab_lut_t->ne[3] != 1 || !ggml_is_contiguous(vocab_lut_t) ||
+         ggml_cuda_tensors_overlap(lattice, vocab_lut_t))) {
+        return 0;
+    }
+
+    const int32_t * vocab_lut = vocab_lut_t ? static_cast<const int32_t *>(vocab_lut_t->data) : nullptr;
     rdna3_dflash2_post_topk_pack_q6k<<<dim3(16, (uint32_t) block_size), 64, 0, cuda_ctx->stream()>>>(
         static_cast<const int32_t *>(cand_n->data),
         static_cast<const float *>(logits_n->data),
@@ -4475,9 +4470,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
 #ifdef GGML_USE_HIP
-            if (rdna3_def_gdn_gates_cg == cgraph && rdna3_def_gdn_gates_node == node) {
-                fused_state_cpy.fg = rdna3_def_gdn_gates_fg;
-                rdna3_def_gdn_gates_node = nullptr;
+            if (cuda_ctx->rdna3_def_gdn_gates.cg == cgraph && cuda_ctx->rdna3_def_gdn_gates.node == node) {
+                fused_state_cpy.fg = {
+                    cuda_ctx->rdna3_def_gdn_gates.ba,
+                    cuda_ctx->rdna3_def_gdn_gates.ssm_dt,
+                    cuda_ctx->rdna3_def_gdn_gates.ssm_a,
+                    cuda_ctx->rdna3_def_gdn_gates.ba_stride1,
+                    cuda_ctx->rdna3_def_gdn_gates.alpha_off,
+                    cuda_ctx->rdna3_def_gdn_gates.beta_off,
+                };
+                cuda_ctx->rdna3_def_gdn_gates.clear();
                 rdna3_fusion_hit("WS20A_gdn_scan_fused_gates");
             }
 #endif
@@ -6460,12 +6462,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
             }
             const ggml_tensor * cand_n = nullptr, * logits_n = nullptr, * gate_n = nullptr;
-            const ggml_tensor * anchor_src = nullptr, * next_w = nullptr, * prev_w = nullptr;
-            if (rdna3_find_dflash2_tail_inputs(cgraph, start, i, cand_n, logits_n, gate_n, anchor_src, next_w, prev_w)) {
+            const ggml_tensor * anchor_src = nullptr, * next_w = nullptr, * prev_w = nullptr, * vocab_lut_t = nullptr;
+            if (rdna3_find_dflash2_tail_inputs(cgraph, start, i, cand_n, logits_n, gate_n, anchor_src, next_w, prev_w, vocab_lut_t)) {
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(cand_n), cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(logits_n), cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gate_n), cgraph->nodes[i]);
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(anchor_src), cgraph->nodes[i]);
+                if (vocab_lut_t) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(vocab_lut_t), cgraph->nodes[i]);
+                }
             }
         }
         // WS-4d: keep conv_k2 inputs (hidden, dynamic, base, res_t) alive until ADD + RMS_NORM + MUL finishes
@@ -6601,7 +6606,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     !r_args.delayed_softmax && !r_args.prob_bias && r_args.n_groups == 0) {
                     int n_ops = (r_args.sqrt_softplus ? 2 : 1) + 4 + (r_args.norm ? 5 : 0) + (r_args.scale ? 1 : 0);
                     if (i + 1 + n_ops <= cgraph->n_nodes) {
-                        ggml_cuda_rdna3_moe_router_topk_init_counter(cuda_ctx->device);
+                        cuda_ctx->ensure_rdna3_router_counter(cuda_ctx->device, cuda_ctx->curr_stream_no);
                         ggml_tensor * router_x = cgraph->nodes[i]->src[1];
                         ggml_tensor * ids_n    = cgraph->nodes[i + 1 + (r_args.sqrt_softplus ? 2 : 1) + 2];
                         ggml_tensor * wt_n     = cgraph->nodes[i + 1 + n_ops - 1];

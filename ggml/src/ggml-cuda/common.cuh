@@ -1728,6 +1728,55 @@ struct ggml_backend_cuda_context {
     };
 
     rdna3_qsa_sparse_buf rdna3_qsa_sparse;
+
+    struct rdna3_def_gdn_gates_state {
+        const ggml_cgraph * cg         = nullptr;
+        const ggml_tensor * node       = nullptr;
+        const float       * ba         = nullptr;
+        const float       * ssm_dt     = nullptr;
+        const float       * ssm_a      = nullptr;
+        int64_t             ba_stride1 = 0;
+        int64_t             alpha_off  = 0;
+        int64_t             beta_off   = 0;
+        void clear() { cg = nullptr; node = nullptr; ba = nullptr; }
+    };
+    rdna3_def_gdn_gates_state rdna3_def_gdn_gates;
+
+    uint32_t * rdna3_router_counters[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+
+    uint32_t * ensure_rdna3_router_counter(int dev, int s_no) {
+        if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || s_no < 0 || s_no >= GGML_CUDA_MAX_STREAMS) {
+            return nullptr;
+        }
+        if (!rdna3_router_counters[dev][s_no]) {
+            ggml_cuda_set_device(dev);
+            uint32_t * ptr = nullptr;
+            if (cudaMalloc(&ptr, sizeof(uint32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            if (cudaMemset(ptr, 0, sizeof(uint32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFree(ptr);
+                return nullptr;
+            }
+            rdna3_router_counters[dev][s_no] = ptr;
+        }
+        return rdna3_router_counters[dev][s_no];
+    }
+
+    void destroy_rdna3_router_counters() {
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                if (rdna3_router_counters[d][s]) {
+                    (void) cudaFree(rdna3_router_counters[d][s]);
+                    rdna3_router_counters[d][s] = nullptr;
+                }
+            }
+        }
+    }
+
+    const ggml_tensor * rdna3_dflash2_vocab_lut = nullptr;
 #endif
 };
 

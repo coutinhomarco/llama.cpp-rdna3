@@ -514,6 +514,8 @@ static void launch_gated_delta_net(
     }
 #endif
 
+    GGML_ASSERT(fg.ba == nullptr);
+
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     switch (S_v) {
         case 16:
@@ -586,7 +588,8 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 }
 
 static void ggml_cuda_op_gated_delta_net_impl(
-        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+        const ggml_cuda_gdn_fused_gates * direct_fg = nullptr) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -693,7 +696,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     }
 
-    const ggml_cuda_gdn_fused_gates fg = cache ? cache->fg : ggml_cuda_gdn_fused_gates{};
+    const ggml_cuda_gdn_fused_gates fg = cache ? cache->fg : (direct_fg ? *direct_fg : ggml_cuda_gdn_fused_gates{});
     const ggml_cuda_gdn_fused_gates fg_empty = {};
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP, FG) \
@@ -746,6 +749,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
 }
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#ifdef GGML_USE_HIP
+    if (ctx.rdna3_def_gdn_gates.node == dst && ctx.rdna3_def_gdn_gates.ba != nullptr) {
+        ggml_cuda_gdn_fused_gates fg = {
+            ctx.rdna3_def_gdn_gates.ba,
+            ctx.rdna3_def_gdn_gates.ssm_dt,
+            ctx.rdna3_def_gdn_gates.ssm_a,
+            ctx.rdna3_def_gdn_gates.ba_stride1,
+            ctx.rdna3_def_gdn_gates.alpha_off,
+            ctx.rdna3_def_gdn_gates.beta_off,
+        };
+        ctx.rdna3_def_gdn_gates.clear();
+        ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr, &fg);
+        return;
+    }
+#endif
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr);
 }
 

@@ -34,8 +34,6 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * ids);
 
 #ifdef GGML_USE_HIP
-void ggml_cuda_rdna3_moe_router_topk_init_counter(int device);
-
 bool ggml_cuda_op_rdna3_moe_router_topk(ggml_backend_cuda_context &     ctx,
                                         const ggml_tensor *             router_w,
                                         const ggml_tensor *             router_x,
