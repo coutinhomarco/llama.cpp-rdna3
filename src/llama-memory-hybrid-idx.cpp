@@ -387,10 +387,7 @@ struct llama_memory_hybrid_idx::kpool_dev_meta {
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
 struct llama_memory_hybrid_idx_context::kpool_state {
-    std::vector<uint32_t> is_new;
-    std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
-    std::vector<std::pair<llama_seq_id, uint32_t>> new_pools; // O(n_new) list of (seq, pool_idx) marked in this ubatch
-    uint32_t generation = 0;
+    std::unique_ptr<llama_memory_hybrid_idx::kpool_stamp_buf> stamps;
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
@@ -426,6 +423,19 @@ int64_t kpool_rank(const std::vector<kpool_cell> & cells, llama_pos pos, uint64_
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+
+std::unique_ptr<llama_memory_hybrid_idx::kpool_stamp_buf> llama_memory_hybrid_idx::kpool_stamp_acquire() {
+    if (kpool_stamps) {
+        return std::move(kpool_stamps);
+    }
+    return std::make_unique<kpool_stamp_buf>();
+}
+
+void llama_memory_hybrid_idx::kpool_stamp_release(std::unique_ptr<kpool_stamp_buf> buf) {
+    if (buf && !kpool_stamps) {
+        kpool_stamps = std::move(buf);
+    }
+}
 
 bool llama_memory_hybrid_idx::has_dev_kpool() const {
     static const bool enabled = []() {
@@ -690,7 +700,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
-llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
+llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
+    if (mem != nullptr && kpool_st && kpool_st->stamps) {
+        mem->kpool_stamp_release(std::move(kpool_st->stamps));
+    }
+}
 
 bool llama_memory_hybrid_idx_context::next() {
     // Clear only after a successful ubatch.
@@ -803,16 +817,21 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t kv_size = idx->get_size();
     const uint32_t kpool   = mem->get_kpool();
 
+    if (!st.stamps) {
+        st.stamps = mem->kpool_stamp_acquire();
+    }
+    auto & sb = *st.stamps;
+
     st.n_pool_real = lay.n_pool_real;
     st.n_new       = 0;
-    st.new_pools.clear();
-    if (++st.generation == 0) {
-        std::fill(st.is_new.begin(),  st.is_new.end(),  0);
-        std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
-        st.generation = 1;
+    sb.new_pools.clear();
+    if (++sb.generation == 0) {
+        std::fill(sb.is_new.begin(),  sb.is_new.end(),  0);
+        std::fill(sb.rep_gen.begin(), sb.rep_gen.end(), 0);
+        sb.generation = 1;
     }
-    st.is_new.resize(lay.n_pool_real, 0);
-    st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
+    sb.is_new.resize(lay.n_pool_real, 0);
+    sb.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
 
     std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
 
@@ -821,10 +840,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     auto mark = [&](llama_seq_id s, size_t k) {
         const auto & sq  = lay.seqs[s];
         const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].cell;
-        if (st.rep_gen[rep] != st.generation) {
-            st.rep_gen[rep] = st.generation;
-            st.is_new[pool_start[s] + k] = st.generation;
-            st.new_pools.emplace_back(s, (uint32_t) k);
+        if (sb.rep_gen[rep] != sb.generation) {
+            sb.rep_gen[rep] = sb.generation;
+            sb.is_new[pool_start[s] + k] = sb.generation;
+            sb.new_pools.emplace_back(s, (uint32_t) k);
             ++st.n_new;
         }
     };
@@ -848,7 +867,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             mark(s, it - sq.pools.begin());
         }
     }
-    GGML_ASSERT(ip == st.is_new.size());
+    GGML_ASSERT(ip == sb.is_new.size());
 
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
@@ -956,7 +975,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const bool by_order = mem->get_kpool_by_order();
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
-    GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+    GGML_ASSERT(st.stamps != nullptr && st.stamps->is_new.size() == st.n_pool_real);
     GGML_ASSERT((range_mask || pool_mask->ne[0] == (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
@@ -1006,7 +1025,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             std::fill(npos, npos + 4*n_new_g, 0);
         }
         uint32_t i_new = 0;
-        for (const auto & np : st.new_pools) {
+        for (const auto & np : st.stamps->new_pools) {
             const auto & nsq = lay.seqs[np.first];
             const uint32_t j   = nsq.pools[np.second];
             const uint32_t rep = nsq.cells[j + kpool - 1].cell;
@@ -1267,7 +1286,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 is_rep[gcell(sq, rep)] = 1;
             }
 
-            if (st.is_new[ip_all] == st.generation) {
+            if (st.stamps->is_new[ip_all] == st.stamps->generation) {
                 GGML_ASSERT(i_new < n_new);
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].cell);

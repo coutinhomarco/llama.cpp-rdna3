@@ -121,6 +121,16 @@ public:
     void dev_kpool_invalidate_from(uint32_t pool_idx);
     kpool_dev_meta * get_dev_kpool_meta() const { return kpool_dev.get(); }
 
+    // Reusable host stamp buffers for kpool_build_state (#38)
+    struct kpool_stamp_buf {
+        std::vector<uint32_t> is_new;
+        std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
+        std::vector<std::pair<llama_seq_id, uint32_t>> new_pools; // O(n_new) list of (seq, pool_idx) marked in this ubatch
+        uint32_t generation = 0;
+    };
+    std::unique_ptr<kpool_stamp_buf> kpool_stamp_acquire();
+    void kpool_stamp_release(std::unique_ptr<kpool_stamp_buf> buf);
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -135,6 +145,7 @@ private:
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
     std::unique_ptr<kpool_dev_meta> kpool_dev;
+    std::unique_ptr<kpool_stamp_buf> kpool_stamps;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);

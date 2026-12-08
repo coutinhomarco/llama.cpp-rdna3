@@ -989,6 +989,7 @@ struct llm_graph_params {
 
         return
             greedy_argmax_only              == other.greedy_argmax_only              &&
+            cparams.dflash2_compact_selector == other.cparams.dflash2_compact_selector &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -1066,6 +1067,9 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_dflash2_selector = nullptr; // [2*top_k + (block_size-2)*(top_k+top_k^2), n_blocks] compact DFlash2 lattice
+
+    ggml_tensor * get_dflash2_selector() const { return t_dflash2_selector; }
 
     std::vector<ggml_tensor *> t_layer_inp;
 

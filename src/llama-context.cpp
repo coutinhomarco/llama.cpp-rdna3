@@ -976,11 +976,12 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    if (!sched) {
+    if (!sched || sched_synced) {
         return;
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    sched_synced = true;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1279,6 +1280,27 @@ float * llama_context::get_embeddings_nextn_ith(int32_t i) {
         return nullptr;
 #endif
     }
+}
+
+void llama_context::set_dflash2_compact_selector(bool value) {
+    if (cparams.dflash2_compact_selector != value) {
+        cparams.dflash2_compact_selector = value;
+        sched_need_reserve = true;
+    }
+}
+
+const float * llama_context::get_dflash2_selector_ith(int32_t i, int32_t * out_n_pred) {
+    if (dflash2_selector.data == nullptr || i < 0 || (size_t) i >= dflash2_selector_off.size()) {
+        return nullptr;
+    }
+    const int32_t off = dflash2_selector_off[i];
+    if (off < 0) {
+        return nullptr;
+    }
+    if (out_n_pred != nullptr) {
+        *out_n_pred = dflash2_selector_n_pred[i];
+    }
+    return dflash2_selector.data + off;
 }
 
 float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
@@ -2022,6 +2044,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        sched_synced = false;
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -2495,6 +2518,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
+    int64_t n_sel_floats_prev = 0;
+    if (dflash2_selector.has_data()) {
+        dflash2_selector_off.assign(n_tokens_all, -1);
+        dflash2_selector_n_pred.assign(n_tokens_all, 0);
+    }
+
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -2745,6 +2774,51 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // extract compact DFlash2 selector output (#46)
+        {
+            auto * t_sel = (cparams.dflash2_compact_selector && !cparams.embeddings_nextn) ? res->get_dflash2_selector() : nullptr;
+            if (dflash2_selector.data && t_sel) {
+                ggml_backend_t backend_sel = ggml_backend_sched_get_tensor_backend(cur_sched, t_sel);
+                GGML_ASSERT(backend_sel != nullptr && t_sel->type == GGML_TYPE_F32 && ggml_is_contiguous(t_sel));
+
+                const int64_t top_k            = model.hparams.dflash_selector_top_k;
+                const int64_t row_used         = top_k + top_k * top_k;
+                const int64_t n_blocks         = ubatch.n_seqs_unq;
+                const int64_t tokens_per_block = ubatch.n_tokens / n_blocks;
+                const int64_t block_size       = std::min<int64_t>(tokens_per_block, model.hparams.dflash_block_size);
+                const int64_t block_floats     = 2 * top_k + (block_size - 2) * row_used;
+                const int64_t n_floats         = block_floats * n_blocks;
+                GGML_ASSERT(block_size >= 2 && ggml_nelements(t_sel) == n_floats);
+                GGML_ASSERT(n_sel_floats_prev + n_floats <= (int64_t) dflash2_selector.size);
+
+                sched_synced = false;
+                const size_t nbytes = (size_t) n_floats * sizeof(float);
+#ifdef SPEC_TIMING_TRACE
+                const int64_t t_ds0 = ggml_spec_trace_enabled() ? ggml_spec_trace_now_ns() : 0;
+#endif
+                ggml_backend_tensor_get_async(backend_sel, t_sel, dflash2_selector.data + n_sel_floats_prev, 0, nbytes);
+#ifdef SPEC_TIMING_TRACE
+                if (ggml_spec_trace_enabled()) {
+                    const int64_t t_ds1 = ggml_spec_trace_now_ns();
+                    ggml_spec_trace_logf("D2H_DFLASH2_SEL bytes=%zu us=%.1f\n",
+                        nbytes, (t_ds1 - t_ds0) * 1e-3);
+                }
+#endif
+
+                GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+                const auto & batch_idxs = ubatch.data->batch_idxs;
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    const int64_t blk_off = n_sel_floats_prev + b * block_floats;
+                    for (int64_t p = 1; p < block_size; ++p) {
+                        const int32_t bi = batch_idxs[b * tokens_per_block + p];
+                        dflash2_selector_off[bi]    = (int32_t) (blk_off + (p == 1 ? 0 : 2 * top_k + (p - 2) * row_used));
+                        dflash2_selector_n_pred[bi] = (int32_t) (p == 1 ? 1 : top_k);
+                    }
+                }
+                n_sel_floats_prev += n_floats;
+            }
+        }
+
         if (extract_all_idxs) {
             GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
             GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
@@ -2864,6 +2938,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_logits     = !cparams.embeddings || graph_has_logits;
     bool has_embd       = cparams.embeddings;
     bool has_embd_nextn = cparams.embeddings_nextn;
+    const bool has_dflash2_sel = cparams.dflash2_compact_selector && !cparams.embeddings_nextn && hparams.dflash_selector_top_k > 0;
 
     // TODO: hacky enc-dec support
     if (model.arch == LLM_ARCH_T5) {
@@ -2878,6 +2953,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
+    dflash2_selector.size = has_dflash2_sel
+        ? (size_t) (hparams.dflash_selector_top_k + hparams.dflash_selector_top_k * hparams.dflash_selector_top_k) * n_batch
+        : 0;
 
     if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
         // unmasked: nextn row exists for every token in the batch, not just
@@ -2905,8 +2983,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + embd.size + embd_nextn.size + dflash2_selector.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (                                                                                                  backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -2923,6 +3001,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             logits.data = nullptr;
             embd.data = nullptr;
             embd_nextn.data = nullptr;
+            dflash2_selector.data = nullptr;
             for (auto & layer_inp : embd_layer_inp) {
                 layer_inp = {nullptr, 0};
             }
@@ -2956,6 +3035,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
     offset += embd_nextn.size * sizeof(float);
+
+    dflash2_selector = has_dflash2_sel ? buffer_view<float>{(float *) (base + offset), dflash2_selector.size} : buffer_view<float>{nullptr, 0};
+    offset += dflash2_selector.size * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
         if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
@@ -3398,6 +3480,7 @@ ggml_status llama_context::graph_compute_with_sched(
 
     copy_experts.reset();
 
+    sched_synced = false;
     auto status = ggml_backend_sched_graph_compute_async(s, gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -4603,6 +4686,7 @@ void llama_context::opt_epoch_iter(
             ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
             ggml_opt_alloc(opt_ctx, train);
 
+            sched_synced = false;
             res->set_inputs(&ubatch);
             {
                 struct ggml_tensor * labels = ggml_opt_labels(opt_ctx);
@@ -4617,6 +4701,7 @@ void llama_context::opt_epoch_iter(
             }
             copy_experts.reset();
             ggml_opt_eval(opt_ctx, result);
+            sched_synced = true;
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
             }
@@ -5078,6 +5163,16 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
 
 void llama_set_greedy_argmax(llama_context * ctx, bool enable) {
     ctx->set_greedy_argmax(enable);
+}
+
+void llama_set_dflash2_compact_selector(llama_context * ctx, bool value) {
+    ctx->set_dflash2_compact_selector(value);
+}
+
+const float * llama_get_dflash2_selector_ith(llama_context * ctx, int32_t i, int32_t * out_n_pred) {
+    ctx->synchronize();
+
+    return ctx->get_dflash2_selector_ith(i, out_n_pred);
 }
 
 llama_token llama_get_greedy_argmax_ith(llama_context * ctx, int32_t i) {

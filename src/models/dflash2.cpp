@@ -136,6 +136,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     const int64_t tokens_per_block   = n_tokens / n_blocks;
     const int64_t block_size         = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
+    const bool    compact            = g.cparams.dflash2_compact_selector && !g.cparams.embeddings_nextn;
+    if (compact && block_size <= 1) {
+        return;
+    }
     const int64_t pos_offset         = anchor_skipped ? 1 : 0;
     const int64_t scored_per_block   = tokens_per_block - pos_offset;
     const int64_t n_scored_tokens    = scored_per_block * n_blocks;
@@ -194,7 +198,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);
         ggml_tensor * cond  = ggml_mul(ctx0, predecessor, ggml_repeat(ctx0, gate_bcast, predecessor));
         ggml_tensor * score = ggml_mul_mat(ctx0, successor, cond);
-        if (n_pred == 1) {
+        if (n_pred == 1 && !compact) {
             score = ggml_repeat_4d(ctx0, score, top_k, top_k, n_pos, n_blocks);
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
@@ -204,11 +208,38 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
             score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
         }
 
+        if (compact) {
+            const int64_t score_w = (n_pred == 1) ? top_k : top_k * top_k;
+            return ggml_concat(ctx0,
+                    ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
+                    ggml_reshape_3d(ctx0, score, score_w, n_pos, n_blocks), 0);
+        }
+
         ggml_tensor * row = ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
                 ggml_reshape_3d(ctx0, score, top_k * top_k, n_pos, n_blocks), 0);
         return ggml_pad(ctx0, row, n_embd - row_used, 0, 0, 0);
     };
+
+    if (compact) {
+        // Ultra-compact [32 + 272*(K-1), n_blocks] layout (#46): skip anchor row and pad zeros
+        ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
+                ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
+        ggml_tensor * packed = ggml_reshape_2d(ctx0, score_run(1, 1, anchor_ids), 2 * top_k, n_blocks);
+        if (block_size > 2) {
+            ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
+                    ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+                            cand_blk->nb[1], cand_blk->nb[2], (1 - pos_offset) * cand_blk->nb[1])),
+                    top_k * (block_size - 2) * n_blocks);
+            ggml_tensor * pos2 = ggml_reshape_2d(ctx0, score_run(2, block_size - 2, prev_ids),
+                    row_used * (block_size - 2), n_blocks);
+            packed = ggml_concat(ctx0, packed, pos2, 0);
+        }
+        g.cb(packed, "dflash2_lattice_compact", -1);
+        res->t_dflash2_selector = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return;
+    }
 
     ggml_tensor * packed = ggml_fill(ctx0,
             ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);

@@ -1486,6 +1486,10 @@ extern "C" {
     LLAMA_API void        llama_set_greedy_argmax    (struct llama_context * ctx, bool enable);
     LLAMA_API llama_token llama_get_greedy_argmax_ith(struct llama_context * ctx, int32_t i);
 
+    // Compact DFlash2 selector readback (#46): transfers only active candidate IDs + scores per block.
+    LLAMA_API void          llama_set_dflash2_compact_selector(struct llama_context * ctx, bool value);
+    LLAMA_API const float * llama_get_dflash2_selector_ith    (struct llama_context * ctx, int32_t i, int32_t * out_n_pred);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);

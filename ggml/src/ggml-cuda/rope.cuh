@@ -23,4 +23,16 @@ bool ggml_cuda_op_rdna3_qsa_kpool_mean_norm_rope_set_rows(
     const ggml_tensor * mul_w,
     const ggml_tensor * rope,
     ggml_tensor * set_rows);
+
+bool ggml_cuda_op_rdna3_qsa_kpool_gather_mean_norm_rope_set_rows(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * key_gate,
+    const ggml_tensor * member_idxs,
+    int kpool,
+    int n_new,
+    float scale_val,
+    const ggml_tensor * rms_norm,
+    const ggml_tensor * mul_w,
+    const ggml_tensor * rope,
+    ggml_tensor * set_rows);
 #endif

@@ -125,6 +125,8 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_dflash2_compact_selector(bool value);
+    const float * get_dflash2_selector_ith(int32_t i, int32_t * out_n_pred);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
@@ -370,6 +372,11 @@ private:
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
 
+    // compact DFlash2 selector output (#46)
+    buffer_view<float> dflash2_selector = {nullptr, 0};
+    std::vector<int32_t> dflash2_selector_off;
+    std::vector<int32_t> dflash2_selector_n_pred;
+
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
@@ -423,6 +430,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool sched_synced       = true;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

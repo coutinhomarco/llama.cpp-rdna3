@@ -1029,6 +1029,7 @@ protected:
         bool    backend_sampling; // the block logits can be sampled on the backend
         bool    dev_features;     // the target features can come from the target's device buffer
         bool    nextn_masked;     // h_nextn is only read at the output rows
+        bool    nextn_enable = true; // enable h_nextn extraction
     };
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
@@ -1136,7 +1137,7 @@ protected:
             LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
         }
 
-        llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
+        llama_set_embeddings_nextn(ctx_dft, opt.nextn_enable, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
@@ -1630,6 +1631,7 @@ public:
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    bool use_compact_selector = true;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1642,13 +1644,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
-        // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+        static const bool en_compact_sel = []() {
+            const char * s = std::getenv("GGML_RDNA3_DFLASH2_COMPACT_SELECTOR");
+            return !s || s[0] != '0';
+        }();
+        use_compact_selector = en_compact_sel;
+
+        // DFlash2 reads its compact selector output (or legacy h_nextn when disabled) and never consumes raw logits
         init({
             /* .n_draft_max      = */ block_size - 1,
             /* .backend_sampling = */ false,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
+            /* .nextn_enable     = */ !use_compact_selector,
         });
+        llama_set_dflash2_compact_selector(this->params.ctx_dft, use_compact_selector);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1700,6 +1710,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        const float * lattice = nullptr;
+        if (!use_compact_selector) {
+            lattice = llama_get_embeddings_nextn(ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1710,9 +1726,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_block[seq_id];
 
             auto & result = *dp.result;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -1758,7 +1771,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                int32_t n_pred = selector_top_k;
+                const float * row = use_compact_selector
+                    ? llama_get_dflash2_selector_ith(ctx_dft, beg + i, &n_pred)
+                    : (lattice + (size_t) (beg + i) * n_embd_dec);
+                GGML_ASSERT(row && "DFlash2 selector produced no row");
+                GGML_ASSERT(predecessor >= 0 && predecessor < n_pred);
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
