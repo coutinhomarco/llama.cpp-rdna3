@@ -257,16 +257,15 @@ static __global__ __launch_bounds__(256) void rdna3_silu_q8_256(
     dst[int64_t(tok) * 256 + tid] = y;
 
     float amax = fabsf(y);
-    float qsum = y;
     amax = warp_reduce_max<32>(amax);
-    qsum = warp_reduce_sum<32>(qsum);
-    const float d   = amax / 127.0f;
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float d = amax / 127.0f;
+    const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(y / d);
+    const int qsum = warp_reduce_sum<32, true>((int) q);
 
     const int blk = tok * 16 + (tid >> 5);
-    q8_out[blk].qs[lane] = (int8_t) lrintf(y * inv);
+    q8_out[blk].qs[lane] = q;
     if (lane == 0) {
-        q8_out[blk].ds = make_half2(__float2half(d), __float2half(qsum));
+        q8_out[blk].ds = make_half2(d, d * qsum);
     }
 
     const int pad_blk = tok * 16 + 8 + (tid >> 5);
@@ -302,16 +301,15 @@ static __global__ __launch_bounds__(256) void rdna3_scale_silu_q8_256(
 
     if (q8_out != nullptr) {
         float amax = fabsf(y);
-        float qsum = y;
         amax = warp_reduce_max<32>(amax);
-        qsum = warp_reduce_sum<32>(qsum);
-        const float d   = amax / 127.0f;
-        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const float d = amax / 127.0f;
+        const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(y / d);
+        const int qsum = warp_reduce_sum<32, true>((int) q);
 
         const int blk = tok * 16 + (tid >> 5);
-        q8_out[blk].qs[lane] = (int8_t) lrintf(y * inv);
+        q8_out[blk].qs[lane] = q;
         if (lane == 0) {
-            q8_out[blk].ds = make_half2(__float2half(d), __float2half(qsum));
+            q8_out[blk].ds = make_half2(d, d * qsum);
         }
 
         const int pad_blk = tok * 16 + 8 + (tid >> 5);
@@ -367,16 +365,15 @@ static __global__ __launch_bounds__(512) void rdna3_silu_mul_q8_512(
     dst[int64_t(tok) * 512 + tid] = y;
 
     float amax = fabsf(y);
-    float qsum = y;
     amax = warp_reduce_max<32>(amax);
-    qsum = warp_reduce_sum<32>(qsum);
-    const float d   = amax / 127.0f;
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float d = amax / 127.0f;
+    const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(y / d);
+    const int qsum = warp_reduce_sum<32, true>((int) q);
 
     const int blk = tok * 16 + (tid >> 5);
-    q8_out[blk].qs[lane] = (int8_t) lrintf(y * inv);
+    q8_out[blk].qs[lane] = q;
     if (lane == 0) {
-        q8_out[blk].ds = make_half2(__float2half(d), __float2half(qsum));
+        q8_out[blk].ds = make_half2(d, d * qsum);
     }
 }
 #endif

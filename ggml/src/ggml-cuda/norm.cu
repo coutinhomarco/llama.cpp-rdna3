@@ -886,23 +886,29 @@ static __global__ __launch_bounds__(512) void rdna3_hc_rms_norm_mul_q8_2048(
     dst[row_off + tid] = vy;
 
     float amax = fmaxf(fmaxf(fabsf(vy.x), fabsf(vy.y)), fmaxf(fabsf(vy.z), fabsf(vy.w)));
-    float qsum = vy.x + vy.y + vy.z + vy.w;
 #pragma unroll
     for (int mask = 4; mask > 0; mask >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffULL, amax, mask, 32));
-        qsum += __shfl_xor_sync(0xffffffffULL, qsum, mask, 32);
     }
 
-    const float d   = amax / 127.0f;
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float d = amax / 127.0f;
+    const int8_t q0 = (amax == 0.0f) ? 0 : (int8_t) roundf(vy.x / d);
+    const int8_t q1 = (amax == 0.0f) ? 0 : (int8_t) roundf(vy.y / d);
+    const int8_t q2 = (amax == 0.0f) ? 0 : (int8_t) roundf(vy.z / d);
+    const int8_t q3 = (amax == 0.0f) ? 0 : (int8_t) roundf(vy.w / d);
+    int qsum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+    for (int mask = 4; mask > 0; mask >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffffULL, qsum, mask, 32);
+    }
     const int sub_lane    = tid & 7;
     const int64_t blk_idx = (int64_t(tok) * 4 + stream_id) * 64 + (tid >> 3);
-    q8_out[blk_idx].qs[sub_lane * 4 + 0] = (int8_t) lrintf(vy.x * inv);
-    q8_out[blk_idx].qs[sub_lane * 4 + 1] = (int8_t) lrintf(vy.y * inv);
-    q8_out[blk_idx].qs[sub_lane * 4 + 2] = (int8_t) lrintf(vy.z * inv);
-    q8_out[blk_idx].qs[sub_lane * 4 + 3] = (int8_t) lrintf(vy.w * inv);
+    q8_out[blk_idx].qs[sub_lane * 4 + 0] = q0;
+    q8_out[blk_idx].qs[sub_lane * 4 + 1] = q1;
+    q8_out[blk_idx].qs[sub_lane * 4 + 2] = q2;
+    q8_out[blk_idx].qs[sub_lane * 4 + 3] = q3;
     if (sub_lane == 0) {
-        q8_out[blk_idx].ds = make_half2(__float2half(d), __float2half(qsum));
+        q8_out[blk_idx].ds = make_half2(d, d * qsum);
     }
 }
 

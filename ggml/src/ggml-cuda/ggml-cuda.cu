@@ -2466,8 +2466,15 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+#ifdef GGML_USE_HIP
+    const bool force_dflash2_lut_mmvq =
+        src0->type == GGML_TYPE_Q6_K && ne11 >= 1 && ne11 <= 6 &&
+        strcmp(src0->name, "dflash2_vocab_trim_w_lut") == 0;
+#else
+    constexpr bool force_dflash2_lut_mmvq = false;
+#endif
+    const bool use_mmq_few = !force_dflash2_lut_mmvq && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    if (force_dflash2_lut_mmvq || (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11))) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;

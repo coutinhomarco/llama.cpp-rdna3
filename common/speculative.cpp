@@ -2716,12 +2716,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        static const int adaptive_k_ngram = []() {
-            const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K");
-            return s ? std::atoi(s) : 0;
-        }();
-        const int eff_n_max = (adaptive_k_ngram > 0 && n >= 12) ? std::max(params.n_max, 5) : params.n_max;
-        const int n_max = dparams.n_max >= 0 ? std::min(eff_n_max, dparams.n_max) : eff_n_max;
+        const int n_max = dparams.n_max >= 0 ? std::min(params.n_max, dparams.n_max) : params.n_max;
         if (n_max < params.n_min || n_max <= 0) {
             return;
         }

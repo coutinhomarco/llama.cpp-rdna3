@@ -157,13 +157,13 @@ static __global__ void dsv4_hc_pre_f32(
 
     if constexpr (emit_q8) {
         const int lane = threadIdx.x & 31;
-        float qsum = warp_reduce_sum<32>(out_val);
         const float d = amax / 127.0f;
-        const int8_t q = (amax > 0.0f) ? (int8_t) lrintf(out_val * (127.0f / amax)) : 0;
+        const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(out_val / d);
+        const int qsum = warp_reduce_sum<32, true>((int) q);
         const int64_t blk_idx = it * (n_embd_padded / QK8_1) + (i0 >> 5);
         q8_out[blk_idx].qs[lane] = q;
         if (lane == 0) {
-            q8_out[blk_idx].ds = make_half2(__float2half(d), __float2half(qsum));
+            q8_out[blk_idx].ds = make_half2(d, d * qsum);
         }
     } else {
         GGML_UNUSED_VARS(q8_out, n_embd_padded);

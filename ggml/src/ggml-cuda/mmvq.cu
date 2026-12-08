@@ -2632,12 +2632,12 @@ static __global__ __launch_bounds__(1024, 1) void rdna3_hc_up_pre_q6_K(
         for (int c = 0; c < ncols_dst; ++c) {
             const float yv   = lo_silu[(int64_t) c * lo_s1 + tid];
             const float amax = warp_reduce_max<32>(fabsf(yv));
-            const float qsum = warp_reduce_sum<32>(yv);
             const float d    = amax / 127.0f;
-            const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            smem_y[c][warp].qs[lane] = (int8_t) lrintf(yv * inv);
+            const int8_t q   = (amax == 0.0f) ? 0 : (int8_t) roundf(yv / d);
+            const int qsum   = warp_reduce_sum<32, true>((int) q);
+            smem_y[c][warp].qs[lane] = q;
             if (lane == 0) {
-                smem_y[c][warp].ds = make_half2(__float2half(d), __float2half(qsum));
+                smem_y[c][warp].ds = make_half2(d, d * qsum);
             }
         }
     }
@@ -2690,13 +2690,13 @@ static __global__ __launch_bounds__(1024, 1) void rdna3_hc_up_pre_q6_K(
         }
 
         if constexpr (emit_q8) {
-            const float qsum = warp_reduce_sum<32>(out_val);
             const float d    = amax / 127.0f;
-            const int8_t q   = (amax > 0.0f) ? (int8_t) lrintf(out_val * (127.0f / amax)) : 0;
+            const int8_t q   = (amax == 0.0f) ? 0 : (int8_t) roundf(out_val / d);
+            const int qsum   = warp_reduce_sum<32, true>((int) q);
             const int64_t blk_idx = (int64_t) it * 64 + (i0_out >> 5);
             q8_out[blk_idx].qs[lane] = q;
             if (lane == 0) {
-                q8_out[blk_idx].ds = make_half2(__float2half(d), __float2half(qsum));
+                q8_out[blk_idx].ds = make_half2(d, d * qsum);
             }
         } else {
             GGML_UNUSED(q8_out);
