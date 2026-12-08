@@ -938,6 +938,35 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
 
     // Calculate VKQ tile, need to use logical rather than physical elements for i0 due to transposition of V:
+#ifdef AMD_WMMA_AVAILABLE
+    // On RDNA3, v_wmma*(+0.0h, -x) shifts accumulator rounding by -1 ULP; zero masked-out V rows so stale VRAM cannot leak.
+    uint64_t kv_live_mask = ~uint64_t(0);
+    if (mask_h != nullptr) {
+        static_assert(nbatch_fa <= 64, "kv_live_mask assumes nbatch_fa <= 64");
+        kv_live_mask = 0;
+#pragma unroll
+        for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+            const int i = i0 + threadIdx.x;
+            bool live = false;
+            if (i < nbatch_fa && (!oob_check || i < k_VKQ_sup)) {
+#pragma unroll
+                for (int j = 0; j < ncols1; ++j) {
+                    if ((__half_as_ushort(tile_mask[j*(nbatch_fa + 8) + i]) & 0x7C00) != 0x7C00) {
+                        live = true;
+                    }
+                }
+            }
+            const uint32_t m32 = uint32_t(__ballot(live));
+            kv_live_mask |= uint64_t(m32) << i0;
+        }
+        if (kv_live_mask == 0) {
+            if constexpr (nstages <= 1) {
+                __syncthreads();
+            }
+            return;
+        }
+    }
+#endif // AMD_WMMA_AVAILABLE
 #pragma unroll
     for (int i0_start = 0; i0_start < DVp; i0_start += 2*nbatch_V2) {
         static_assert(DVp % (2*nbatch_V2) == 0, "bad loop size");
@@ -948,12 +977,33 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
                 flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+#ifdef AMD_WMMA_AVAILABLE
+                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices, kv_live_mask);
+#else
                     (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+#endif
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
                 __syncthreads();
             }
+#ifdef AMD_WMMA_AVAILABLE
+            if constexpr (V_is_K_view) {
+                constexpr uint64_t all_live = nbatch_fa == 64 ? ~uint64_t(0) : ((uint64_t(1) << nbatch_fa) - 1);
+                if (i0_stop <= 2*nbatch_K2 && kv_live_mask != all_live) {
+                    const int tid = threadIdx.y * warp_size + threadIdx.x;
+                    const int i0_diff2 = i0_diff / 2;
+                    const int total = nbatch_fa * i0_diff2;
+                    for (int idx = tid; idx < total; idx += nwarps * warp_size) {
+                        const int r = idx / i0_diff2;
+                        if (!((kv_live_mask >> r) & uint64_t(1))) {
+                            tile_V[i0_start/2 + r * stride_tile_V + (idx % i0_diff2)] = make_half2(0.0f, 0.0f);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+#endif // AMD_WMMA_AVAILABLE
         }
         const int tile_V_offset_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? 0 : i0_start/2;
 

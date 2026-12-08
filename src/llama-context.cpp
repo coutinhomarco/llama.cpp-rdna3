@@ -1230,7 +1230,8 @@ float * llama_context::get_embeddings_span(int32_t span) {
 }
 
 void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span) {
-    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd_span);
+    ggml_backend_sched_t cur_sched = active_sched_last ? active_sched_last : sched.get();
+    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(cur_sched, t_embd_span);
     GGML_ASSERT(backend_embd != nullptr);
 
     const auto spans = llama_ubatch_get_spans(ubatch);
@@ -1918,7 +1919,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return s && std::atoi(s) > 0;
     }();
     int adaptive_b_idx = -1;
-    if (adaptive_k_pool && !use_embd_row_slot && n_outputs > 0 && model.hparams.n_layer() > 8) {
+    if (adaptive_k_pool && gtype != LLM_GRAPH_TYPE_ENCODER && !use_embd_row_slot && n_outputs > 0 && model.hparams.n_layer() > 8) {
         if (ubatch.n_tokens == 3) {
             adaptive_b_idx = 0;
         } else if (ubatch.n_tokens == 5) {
@@ -2158,9 +2159,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
+    ggml_backend_sched_t cur_sched = active_sched_last ? active_sched_last : sched.get();
+
     // extract logits
     if (logits.data && t_logits) {
-        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits);
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
@@ -2171,7 +2174,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (embd.data && t_embd_span) {
         output_embd_spans(ubatch, t_embd_span);
     } else if (embd.data && t_embd) {
-        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(cur_sched, t_embd);
         GGML_ASSERT(backend_embd != nullptr);
 
         switch (cparams.pooling_type) {
@@ -2226,7 +2229,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract nextn embeddings (hidden state before the final output norm)
     if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
-        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(cur_sched, t_h_nextn);
         GGML_ASSERT(backend_h != nullptr);
 
         const uint32_t n_embd = hparams.n_embd_out();

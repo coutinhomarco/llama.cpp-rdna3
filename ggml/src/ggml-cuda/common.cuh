@@ -1610,11 +1610,22 @@ struct ggml_backend_cuda_context {
         }
 
         char * allocate(const void * src_ptr, size_t src_bytes, int64_t ne0, int64_t ne1, size_t nb1,
-                        uint8_t is_panel, size_t needed_bytes) {
+                        uint8_t is_panel, size_t needed_bytes, const void * pinned_slot_ptr = nullptr) {
             if (!enabled || !base || needed_bytes > SLOT_BYTES) {
                 return nullptr;
             }
+            int pinned_slot = -1;
+            if (pinned_slot_ptr) {
+                const uintptr_t p = reinterpret_cast<uintptr_t>(pinned_slot_ptr);
+                const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+                if (p >= b && p < b + size_t(MAX_SLOTS) * SLOT_BYTES) {
+                    pinned_slot = int((p - b) / SLOT_BYTES);
+                }
+            }
             for (int i = 0; i < MAX_SLOTS; ++i) {
+                if (i == pinned_slot) {
+                    continue;
+                }
                 const Entry & e = entries[i];
                 if (e.valid && e.src_ptr == src_ptr && e.ne0 == ne0 && e.ne1 == ne1 &&
                     e.nb1 == nb1 && e.is_panel == is_panel) {
@@ -1624,13 +1635,13 @@ struct ggml_backend_cuda_context {
             int slot = -1;
             for (int k = 0; k < MAX_SLOTS; ++k) {
                 const int idx = (next_slot + k) % MAX_SLOTS;
-                if (!entries[idx].valid) {
+                if (idx != pinned_slot && !entries[idx].valid) {
                     slot = idx;
                     break;
                 }
             }
             if (slot < 0) {
-                slot = next_slot;
+                slot = (next_slot == pinned_slot) ? ((next_slot + 1) % MAX_SLOTS) : next_slot;
             }
             next_slot     = (slot + 1) % MAX_SLOTS;
             entries[slot] = Entry{ src_ptr, src_bytes, ne0, ne1, nb1, is_panel, true };

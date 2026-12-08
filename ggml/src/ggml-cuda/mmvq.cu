@@ -2380,12 +2380,12 @@ void ggml_cuda_mul_mat_vec_q(
                     if (total_rows <= 64) {
                         const size_t out_q8_bytes = size_t(total_rows) * size_t(ne01 / QK8_1) * sizeof(block_q8_1);
                         dst_q8_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
-                            dst->data, ggml_nbytes(dst), ne01, total_rows, dst->nb[1], uint8_t(3), out_q8_bytes));
+                            dst->data, ggml_nbytes(dst), ne01, total_rows, dst->nb[1], uint8_t(3), out_q8_bytes, src1_q8_1_ptr));
                     }
                 } else {
                     const size_t out_q8_bytes = size_t(ne1) * size_t(ne01 / QK8_1) * sizeof(block_q8_1);
                     dst_q8_out = reinterpret_cast<block_q8_1 *>(ctx.rdna3_cache.allocate(
-                        dst->data, ggml_nbytes(dst), ne01, ne1, dst->nb[1], uint8_t(0), out_q8_bytes));
+                        dst->data, ggml_nbytes(dst), ne01, ne1, dst->nb[1], uint8_t(0), out_q8_bytes, src1_q8_1_ptr));
                 }
             }
             const uint3 nchannels_y_fd = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);

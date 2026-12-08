@@ -5309,20 +5309,35 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                             (sr_n->nb[1] % sizeof(block_q4_0)) == 0 &&
                             (sr_n->src[1]->nb[0] % sizeof(int64_t)) == 0 &&
                             ggml_nelements(v_raw) == ggml_nelements(sr_n->src[0])) {
-                            const ggml_tensor * src_chain = sr_n->src[0]->src[0];
-                            if (src_chain && src_chain->op == GGML_OP_RESHAPE) {
-                                src_chain = src_chain->src[0];
-                            }
-                            if (src_chain == node) {
+                            const ggml_tensor * v_view = sr_n->src[0];
+                            const ggml_tensor * v_resh = (v_view->src[0] && v_view->src[0]->op == GGML_OP_RESHAPE) ? v_view->src[0] : nullptr;
+                            const ggml_tensor * src_chain = v_resh ? v_resh->src[0] : v_view->src[0];
+                            if (src_chain == node &&
+                                (v_view->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                (!v_resh || (v_resh->flags & GGML_TENSOR_FLAG_OUTPUT) == 0)) {
                                 bool safe = !ggml_cuda_tensors_overlap(sr_n, v_raw) &&
                                             !ggml_cuda_tensors_overlap(sr_n, sr_n->src[1]);
+                                bool found_view = false;
+                                bool found_resh = (v_resh == nullptr);
                                 for (int k = i + 1; k < j && safe; ++k) {
-                                    if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k]) &&
-                                        ggml_cuda_tensors_overlap(cgraph->nodes[k], v_raw)) {
+                                    const ggml_tensor * kn = cgraph->nodes[k];
+                                    if (kn == v_view) {
+                                        found_view = true;
+                                        if (ggml_node_get_use_count(cgraph, k) != 1) {
+                                            safe = false;
+                                        }
+                                    } else if (v_resh && kn == v_resh) {
+                                        found_resh = true;
+                                        if (ggml_node_get_use_count(cgraph, k) != 1) {
+                                            safe = false;
+                                        }
+                                    }
+                                    if (!ggml_cuda_is_view_or_noop(kn) &&
+                                        ggml_cuda_tensors_overlap(kn, v_raw)) {
                                         safe = false;
                                     }
                                 }
-                                if (safe) {
+                                if (safe && found_view && found_resh) {
                                     rdna3_deferred_v_fwht = { cgraph, sr_n, v_raw };
                                     rdna3_fusion_hit("WS4b4_defer_v_fwht64");
                                     return -1;
