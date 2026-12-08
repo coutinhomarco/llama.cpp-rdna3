@@ -766,7 +766,7 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    void unmap_fragment(size_t first, size_t last, struct llama_file * file) {
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
         size_t len = last - first;
@@ -784,6 +784,17 @@ struct llama_mmap::impl {
         if (munmap(next_page_start, len)) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
+#ifdef __linux__
+        static const bool evict_unmapped = []() {
+            const char * s = std::getenv("GGML_RDNA3_MMAP_EVICT_GPU");
+            return !s || std::strcmp(s, "0") != 0;
+        }();
+        if (evict_unmapped && file != nullptr) {
+            (void) posix_fadvise(file->file_id(), (off_t) first, (off_t) len, POSIX_FADV_DONTNEED);
+        }
+#else
+        GGML_UNUSED(file);
+#endif
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
@@ -800,6 +811,17 @@ struct llama_mmap::impl {
             }
         }
         mapped_fragments = std::move(new_mapped_fragments);
+    }
+
+    void prefetch_fragment(size_t first, size_t last) {
+        const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+        const size_t beg = first & ~(page_size - 1);
+        const size_t end = std::min((last + page_size - 1) & ~(page_size - 1), size);
+        if (beg < end) {
+            if (posix_madvise((char *) addr + beg, end - beg, POSIX_MADV_WILLNEED)) {
+                LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n", strerror(errno));
+            }
+        }
     }
 
     ~impl() {
@@ -861,7 +883,13 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    void unmap_fragment(size_t first, size_t last, struct llama_file * file) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        GGML_UNUSED(file);
+    }
+
+    void prefetch_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
     }
@@ -890,7 +918,15 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    void unmap_fragment(size_t first, size_t last, struct llama_file * file) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        GGML_UNUSED(file);
+
+        throw std::runtime_error("mmap not supported");
+    }
+
+    void prefetch_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
 
@@ -909,7 +945,8 @@ llama_mmap::~llama_mmap() = default;
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
-void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::unmap_fragment(size_t first, size_t last, struct llama_file * file) { pimpl->unmap_fragment(first, last, file); }
+void llama_mmap::prefetch_fragment(size_t first, size_t last) { pimpl->prefetch_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;

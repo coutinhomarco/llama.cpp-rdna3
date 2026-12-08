@@ -1705,7 +1705,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
     if (!use_mmap) { return; }
-    mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
+    mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor), files.at(w.idx).get());
 }
 
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {
@@ -2046,9 +2046,18 @@ bool llama_model_loader::load_all_data(
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
-                mapping->unmap_fragment(0, mmap_used.first);
+                auto * file = files.at(idx).get();
+                mapping->unmap_fragment(0, mmap_used.first, file);
                 if (mmap_used.second != 0) {
-                    mapping->unmap_fragment(mmap_used.second, mapping->size());
+                    mapping->unmap_fragment(mmap_used.second, mapping->size(), file);
+                }
+            }
+            if (!lazy.any()) {
+                for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+                    const auto & mmap_used = mmaps_used.at(idx);
+                    if (mmap_used.first < mmap_used.second) {
+                        mappings.at(idx)->prefetch_fragment(mmap_used.first, mmap_used.second);
+                    }
                 }
             }
         }
