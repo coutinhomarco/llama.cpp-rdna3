@@ -4751,6 +4751,48 @@ private:
                 }
             }
             llama_set_greedy_argmax(ctx_tgt, use_fast_greedy);
+
+            int32_t fast_top_k = 0;
+            if (!use_fast_greedy && has_output && ctx_tgt != nullptr) {
+                std::vector<int32_t> slot_n_out(slots.size(), 0);
+                bool ok = true;
+                for (int i = off; i < off + batch.view.size(); ++i) {
+                    if (!batch.tokens[i].output) {
+                        continue;
+                    }
+                    const int32_t sid = batch.tokens[i].id_slot;
+                    if (sid < 0 || (size_t) sid >= slots.size() || slots[sid].id != sid) {
+                        ok = false;
+                        break;
+                    }
+                    slot_n_out[sid]++;
+                }
+                if (ok) {
+                    for (size_t si = 0; si < slots.size(); ++si) {
+                        if (slot_n_out[si] == 0) {
+                            continue;
+                        }
+                        const auto & slot = slots[si];
+                        if (!slot.is_processing() || !slot.task ||
+                            slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                            !slot.task->need_sampling() ||
+                            slot.smpl == nullptr) {
+                            ok = false;
+                            break;
+                        }
+                        const int32_t slot_k = common_sampler_device_top_k(slot.smpl.get(), slot_n_out[si]);
+                        if (slot_k <= 0) {
+                            ok = false;
+                            break;
+                        }
+                        fast_top_k = std::max(fast_top_k, slot_k);
+                    }
+                }
+                if (!ok) {
+                    fast_top_k = 0;
+                }
+            }
+            llama_set_logits_top_k(ctx_tgt, use_fast_greedy ? 0 : fast_top_k);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

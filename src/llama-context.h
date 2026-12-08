@@ -296,6 +296,10 @@ public:
     void        set_greedy_argmax    (bool enable);
     llama_token get_greedy_argmax_ith(int32_t i);
 
+    void                set_logits_top_k          (int32_t k);
+    const llama_token * get_logits_top_k_ids_ith  (int32_t i, int32_t * out_k);
+    const float       * get_logits_top_k_vals_ith (int32_t i, int32_t * out_k);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -498,6 +502,13 @@ private:
     bool                     greedy_argmax_only  = false;
     bool                     logits_argmax_valid = false;
     std::vector<llama_token> logits_argmax;
+
+    // On-GPU exact top-K logit readback (#26)
+    static constexpr int32_t LOGITS_TOP_K_MAX = 64;
+    int32_t                   logits_top_k       = 0;
+    int32_t                   logits_top_k_valid = 0;
+    buffer_view<llama_token>  logits_top_k_ids;
+    buffer_view<float>        logits_top_k_vals;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

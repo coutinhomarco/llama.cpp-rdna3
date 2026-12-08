@@ -313,3 +313,25 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
 
     return true;
 }
+
+bool common_reasoning_budget_is_passthrough(const struct llama_sampler * smpl, int32_t n_outputs) {
+    if (!smpl) {
+        return true;
+    }
+
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    const int32_t n_steps = std::max<int32_t>(1, n_outputs);
+
+    switch (ctx->state) {
+        case REASONING_BUDGET_IDLE:
+        case REASONING_BUDGET_DONE:
+            return ctx->budget > n_steps;
+        case REASONING_BUDGET_COUNTING:
+            return ctx->remaining > n_steps;
+        case REASONING_BUDGET_WAITING_UTF8:
+        case REASONING_BUDGET_FORCING:
+            return false;
+    }
+
+    return false;
+}

@@ -1622,7 +1622,9 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
-    t_logits_argmax = nullptr;
+    t_logits_argmax    = nullptr;
+    t_logits_topk_ids  = nullptr;
+    t_logits_topk_vals = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1672,6 +1674,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits_argmax != nullptr) {
         ggml_set_output(t_logits_argmax);
+    } else if (t_logits_topk_ids != nullptr && t_logits_topk_vals != nullptr) {
+        ggml_set_output(t_logits_topk_ids);
+        ggml_set_output(t_logits_topk_vals);
     } else if (t_logits != nullptr) {
         ggml_set_output(t_logits);
     }
@@ -1812,6 +1817,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     greedy_argmax_only(params.greedy_argmax_only),
+    logits_top_k      (params.logits_top_k),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -4770,6 +4776,24 @@ void llm_graph_context::build_sampling() const {
         ggml_set_name(argmax, "result_logits_argmax");
         ggml_build_forward_expand(gf, argmax);
         res->t_logits_argmax = argmax;
+        return;
+    }
+
+    if (samplers.empty() && logits_top_k > 0 && res->t_logits != nullptr &&
+        ggml_is_contiguous(res->t_logits) &&
+        res->t_logits->type == GGML_TYPE_F32 &&
+        res->t_logits->ne[0] > logits_top_k &&
+        res->t_logits->ne[1] == n_outputs &&
+        res->t_logits->ne[2] == 1 && res->t_logits->ne[3] == 1) {
+        ggml_tensor * topk_ids = ggml_top_k(ctx0, res->t_logits, logits_top_k);
+        ggml_set_name(topk_ids, "result_logits_topk_ids");
+        ggml_tensor * logits_3d = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], res->t_logits->ne[1]);
+        ggml_tensor * topk_vals = ggml_get_rows(ctx0, logits_3d, topk_ids);
+        ggml_set_name(topk_vals, "result_logits_topk_vals");
+        ggml_build_forward_expand(gf, topk_ids);
+        ggml_build_forward_expand(gf, topk_vals);
+        res->t_logits_topk_ids  = topk_ids;
+        res->t_logits_topk_vals = topk_vals;
         return;
     }
 

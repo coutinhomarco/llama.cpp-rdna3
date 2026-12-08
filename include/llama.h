@@ -1486,6 +1486,11 @@ extern "C" {
     LLAMA_API void        llama_set_greedy_argmax    (struct llama_context * ctx, bool enable);
     LLAMA_API llama_token llama_get_greedy_argmax_ith(struct llama_context * ctx, int32_t i);
 
+    // On-GPU exact top-K logit readback (#26): transfers only sorted top-K token IDs + FP32 logits.
+    LLAMA_API void                llama_set_logits_top_k          (struct llama_context * ctx, int32_t k);
+    LLAMA_API const llama_token * llama_get_logits_top_k_ids_ith  (struct llama_context * ctx, int32_t i, int32_t * out_k);
+    LLAMA_API const float       * llama_get_logits_top_k_vals_ith (struct llama_context * ctx, int32_t i, int32_t * out_k);
+
     // Compact DFlash2 selector readback (#46): transfers only active candidate IDs + scores per block.
     LLAMA_API void          llama_set_dflash2_compact_selector(struct llama_context * ctx, bool value);
     LLAMA_API const float * llama_get_dflash2_selector_ith    (struct llama_context * ctx, int32_t i, int32_t * out_n_pred);

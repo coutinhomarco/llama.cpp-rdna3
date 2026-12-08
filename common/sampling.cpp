@@ -125,8 +125,9 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
-    bool is_pure_greedy = false;
-    bool greedy_tail    = false;
+    bool    is_pure_greedy = false;
+    bool    greedy_tail    = false;
+    int32_t device_top_k   = 0;
 
     void reset() {
         prev.clear();
@@ -157,6 +158,30 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
+            int32_t topk_n = 0;
+            const llama_token * topk_ids  = !grmr ? llama_get_logits_top_k_ids_ith (ctx, idx, &topk_n) : nullptr;
+            const float       * topk_vals = !grmr ? llama_get_logits_top_k_vals_ith(ctx, idx, nullptr) : nullptr;
+            if (topk_ids != nullptr && topk_vals != nullptr && topk_n > 0) {
+                cur.resize((size_t) topk_n);
+                bool sorted = true;
+                for (int32_t i = 0; i < topk_n; ++i) {
+                    cur[i] = llama_token_data{topk_ids[i], topk_vals[i], 0.0f};
+                    if (i > 0 && sorted) {
+                        const auto & a = cur[i - 1];
+                        const auto & b = cur[i];
+                        if (!(a.logit != b.logit ? a.logit > b.logit : a.id < b.id)) {
+                            sorted = false;
+                        }
+                    }
+                }
+                if (!sorted) {
+                    std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                        return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
+                    });
+                }
+                cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
@@ -473,6 +498,56 @@ struct common_sampler * common_sampler_init(
         params.penalty_present == 0.0f &&
         params.dry_multiplier == 0.0f;
 
+    int32_t device_top_k = 0;
+    if (!grmr &&
+        !params.backend_sampling &&
+        !params.ignore_eos &&
+        params.n_probs == 0 &&
+        !has_logit_bias &&
+        params.mirostat == 0) {
+        for (const auto & cnstr : params.samplers) {
+            bool noop_before_topk = false;
+            switch (cnstr) {
+                case COMMON_SAMPLER_TYPE_TOP_K:
+                    if (params.top_k >= 1 && params.top_k <= 64) {
+                        device_top_k = params.top_k;
+                    }
+                    break;
+                case COMMON_SAMPLER_TYPE_PENALTIES:
+                    noop_before_topk = (params.penalty_last_n <= 0) ||
+                        (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+                    break;
+                case COMMON_SAMPLER_TYPE_DRY:
+                    noop_before_topk = (params.dry_multiplier == 0.0f || params.dry_base < 1.0f || params.dry_penalty_last_n <= 0);
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    noop_before_topk = (params.top_n_sigma <= 0.0f);
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_P:
+                    noop_before_topk = (params.top_p >= 1.0f);
+                    break;
+                case COMMON_SAMPLER_TYPE_MIN_P:
+                    noop_before_topk = (params.min_p <= 0.0f);
+                    break;
+                case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                    noop_before_topk = (params.typ_p >= 1.0f);
+                    break;
+                case COMMON_SAMPLER_TYPE_XTC:
+                    noop_before_topk = (params.xtc_probability <= 0.0f || params.xtc_threshold > 0.5f);
+                    break;
+                default:
+                    noop_before_topk = false;
+                    break;
+            }
+            if (device_top_k > 0 || !noop_before_topk) {
+                break;
+            }
+        }
+    }
+    if (device_top_k == 0 && is_pure_greedy) {
+        device_top_k = 1;
+    }
+
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
@@ -485,6 +560,7 @@ struct common_sampler * common_sampler_init(
         /* .rng            = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
         /* .is_pure_greedy = */ is_pure_greedy,
         /* .greedy_tail    = */ greedy_tail,
+        /* .device_top_k   = */ device_top_k,
     };
 
     return result;
@@ -571,6 +647,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rng            = */ gsmpl->rng,
         /* .is_pure_greedy = */ gsmpl->is_pure_greedy,
         /* .greedy_tail    = */ gsmpl->greedy_tail,
+        /* .device_top_k   = */ gsmpl->device_top_k,
     };
 }
 
@@ -594,6 +671,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->rng            = src->rng;
     dst->is_pure_greedy = src->is_pure_greedy;
     dst->greedy_tail    = src->greedy_tail;
+    dst->device_top_k   = src->device_top_k;
     dst->t_total_us     = src->t_total_us;
 }
 
@@ -657,6 +735,13 @@ bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl) {
 
 bool common_sampler_has_greedy_tail(const struct common_sampler * gsmpl) {
     return gsmpl && gsmpl->greedy_tail;
+}
+
+int32_t common_sampler_device_top_k(const struct common_sampler * gsmpl, int32_t n_outputs) {
+    if (!gsmpl || gsmpl->device_top_k <= 0) {
+        return 0;
+    }
+    return common_reasoning_budget_is_passthrough(gsmpl->rbudget, n_outputs) ? gsmpl->device_top_k : 0;
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {

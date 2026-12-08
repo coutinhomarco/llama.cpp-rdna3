@@ -1338,6 +1338,80 @@ llama_token llama_context::get_greedy_argmax_ith(int32_t i) {
     }
 }
 
+void llama_context::set_logits_top_k(int32_t k) {
+    static const bool env_on = []() {
+        const char * s = std::getenv("GGML_RDNA3_GPU_TOPK_READBACK");
+        return !s || std::strcmp(s, "0") != 0;
+    }();
+    auto * output_dev = model.dev_output();
+    const bool gpu_output = output_dev != nullptr && ggml_backend_dev_type(output_dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    const int32_t n_vocab = (int32_t) model.vocab.n_tokens();
+    if (env_on && gpu_output && k >= 1 && k <= LOGITS_TOP_K_MAX && k < n_vocab) {
+        logits_top_k = k;
+    } else {
+        logits_top_k = 0;
+        logits_top_k_valid = 0;
+    }
+}
+
+const llama_token * llama_context::get_logits_top_k_ids_ith(int32_t i, int32_t * out_k) {
+    if (logits_top_k_valid <= 0 || !logits_top_k_ids.has_data()) {
+        if (out_k) {
+            *out_k = 0;
+        }
+        return nullptr;
+    }
+    output_reorder();
+    try {
+        const int64_t row = output_resolve_row(i);
+        const int64_t off = row * (int64_t) logits_top_k_valid;
+        if (row < 0 || off + logits_top_k_valid > (int64_t) logits_top_k_ids.size) {
+            if (out_k) {
+                *out_k = 0;
+            }
+            return nullptr;
+        }
+        if (out_k) {
+            *out_k = logits_top_k_valid;
+        }
+        return logits_top_k_ids.data + off;
+    } catch (const std::exception &) {
+        if (out_k) {
+            *out_k = 0;
+        }
+        return nullptr;
+    }
+}
+
+const float * llama_context::get_logits_top_k_vals_ith(int32_t i, int32_t * out_k) {
+    if (logits_top_k_valid <= 0 || !logits_top_k_vals.has_data()) {
+        if (out_k) {
+            *out_k = 0;
+        }
+        return nullptr;
+    }
+    output_reorder();
+    try {
+        const int64_t row = output_resolve_row(i);
+        const int64_t off = row * (int64_t) logits_top_k_valid;
+        if (row < 0 || off + logits_top_k_valid > (int64_t) logits_top_k_vals.size) {
+            if (out_k) {
+                *out_k = 0;
+            }
+            return nullptr;
+        }
+        if (out_k) {
+            *out_k = logits_top_k_valid;
+        }
+        return logits_top_k_vals.data + off;
+    } catch (const std::exception &) {
+        if (out_k) {
+            *out_k = 0;
+        }
+        return nullptr;
+    }
+}
+
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     output_reorder();
 
@@ -2524,6 +2598,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         dflash2_selector_n_pred.assign(n_tokens_all, 0);
     }
 
+    logits_argmax_valid = false;
+    logits_top_k_valid = 0;
+
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -2635,9 +2712,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits (or fast-path on-GPU greedy argmax token IDs)
+        // extract logits (or fast-path on-GPU greedy argmax / exact top-K readback)
         ggml_backend_sched_t cur_sched = active_sched_last ? active_sched_last : sched.get();
         auto * t_logits_argmax = res->t_logits_argmax;
+        auto * t_logits_topk_ids  = res->t_logits_topk_ids;
+        auto * t_logits_topk_vals = res->t_logits_topk_vals;
         if (greedy_argmax_only && t_logits_argmax && n_outputs > 0) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits_argmax);
             GGML_ASSERT(backend_res != nullptr);
@@ -2654,7 +2733,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     (size_t)(n_outputs*sizeof(llama_token)), (t_d2h1 - t_d2h0) * 1e-3);
             }
 #endif
+        } else if (logits_top_k > 0 && t_logits_topk_ids && t_logits_topk_vals && n_outputs > 0 &&
+                   logits_top_k_ids.data && logits_top_k_vals.data) {
+            ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits_topk_ids);
+            ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits_topk_vals);
+            GGML_ASSERT(backend_ids != nullptr && backend_vals != nullptr);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * (int64_t) logits_top_k <= (int64_t) logits_top_k_ids.size);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * (int64_t) logits_top_k <= (int64_t) logits_top_k_vals.size);
+            const size_t n_elems = (size_t) n_outputs * (size_t) logits_top_k;
+#ifdef SPEC_TIMING_TRACE
+            const int64_t t_d2h0 = ggml_spec_trace_enabled() ? ggml_spec_trace_now_ns() : 0;
+#endif
+            ggml_backend_tensor_get_async(backend_ids,  t_logits_topk_ids,  logits_top_k_ids.data  + n_outputs_prev * logits_top_k, 0, n_elems * sizeof(llama_token));
+            ggml_backend_tensor_get_async(backend_vals, t_logits_topk_vals, logits_top_k_vals.data + n_outputs_prev * logits_top_k, 0, n_elems * sizeof(float));
+            logits_top_k_valid = logits_top_k;
+#ifdef SPEC_TIMING_TRACE
+            if (ggml_spec_trace_enabled()) {
+                const int64_t t_d2h1 = ggml_spec_trace_now_ns();
+                ggml_spec_trace_logf("D2H_LOGITS bytes=%zu us=%.1f\n",
+                    n_elems * (sizeof(llama_token) + sizeof(float)), (t_d2h1 - t_d2h0) * 1e-3);
+            }
+#endif
         } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+            logits_argmax_valid = false;
+            logits_top_k_valid = 0;
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2950,6 +3052,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
 
+    const size_t topk_count = has_logits ? (size_t) LOGITS_TOP_K_MAX * n_outputs_max : 0;
+
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
@@ -2983,8 +3087,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + dflash2_selector.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                                                  backend_token_count) * sizeof(llama_token);
+        (logits.size + topk_count + embd.size + embd_nextn.size + dflash2_selector.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (              topk_count +                                                                                        backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -2999,6 +3103,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             // TODO: not needed?
             buf_output = nullptr;
             logits.data = nullptr;
+            logits_top_k_ids = {nullptr, 0};
+            logits_top_k_vals = {nullptr, 0};
             embd.data = nullptr;
             embd_nextn.data = nullptr;
             dflash2_selector.data = nullptr;
@@ -3029,6 +3135,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
     offset += logits.size * sizeof(float);
+
+    logits_top_k_vals = topk_count > 0 ? buffer_view<float>{(float *) (base + offset), topk_count} : buffer_view<float>{nullptr, 0};
+    offset += topk_count * sizeof(float);
+
+    logits_top_k_ids = topk_count > 0 ? buffer_view<llama_token>{(llama_token *) (base + offset), topk_count} : buffer_view<llama_token>{nullptr, 0};
+    offset += topk_count * sizeof(llama_token);
 
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
     offset += embd.size * sizeof(float);
@@ -3089,6 +3201,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits_argmax.assign(n_outputs_max, LLAMA_TOKEN_NULL);
     logits_argmax_valid = false;
+    logits_top_k_valid = 0;
 
     this->n_outputs = 0;
 
@@ -3142,13 +3255,22 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0 && !logits_argmax_valid) {
+        if (logits.size > 0 && !logits_argmax_valid && logits_top_k_valid <= 0) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
         }
         if (logits_argmax_valid && i0 < logits_argmax.size() && i1 < logits_argmax.size()) {
             std::swap(logits_argmax[i0], logits_argmax[i1]);
+        }
+        if (logits_top_k_valid > 0 && logits_top_k_ids.has_data() && logits_top_k_vals.has_data()) {
+            const uint64_t k = (uint64_t) logits_top_k_valid;
+            if ((i0 + 1) * k <= logits_top_k_ids.size && (i1 + 1) * k <= logits_top_k_ids.size) {
+                for (uint64_t j = 0; j < k; j++) {
+                    std::swap(logits_top_k_ids.data[i0*k + j], logits_top_k_ids.data[i1*k + j]);
+                    std::swap(logits_top_k_vals.data[i0*k + j], logits_top_k_vals.data[i1*k + j]);
+                }
+            }
         }
 
         if (embd.size > 0) {
@@ -3425,6 +3547,7 @@ llm_graph_params llama_context::graph_params(
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.greedy_argmax_only =*/ greedy_argmax_only && n_outputs > 0 && sampling.samplers.empty(),
+        /*.logits_top_k       =*/ (!greedy_argmax_only && n_outputs > 0 && sampling.samplers.empty()) ? logits_top_k : 0,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -5179,6 +5302,22 @@ llama_token llama_get_greedy_argmax_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_greedy_argmax_ith(i);
+}
+
+void llama_set_logits_top_k(llama_context * ctx, int32_t k) {
+    ctx->set_logits_top_k(k);
+}
+
+const llama_token * llama_get_logits_top_k_ids_ith(llama_context * ctx, int32_t i, int32_t * out_k) {
+    ctx->synchronize();
+
+    return ctx->get_logits_top_k_ids_ith(i, out_k);
+}
+
+const float * llama_get_logits_top_k_vals_ith(llama_context * ctx, int32_t i, int32_t * out_k) {
+    ctx->synchronize();
+
+    return ctx->get_logits_top_k_vals_ith(i, out_k);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

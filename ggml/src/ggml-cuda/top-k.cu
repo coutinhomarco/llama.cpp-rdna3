@@ -83,6 +83,9 @@ static int next_power_of_2(int x) {
 }
 
 static __device__ __forceinline__ uint32_t top_k_float_to_ordered(float value) {
+    if (value == 0.0f) {
+        value = 0.0f; // map -0.0f to +0.0f so ties match IEEE-754 == (lowest index wins)
+    }
     const uint32_t bits = __float_as_uint(value);
     const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
     return bits ^ mask;
@@ -326,6 +329,7 @@ static __device__ __forceinline__ bool rdna3_topk_better(uint32_t ka, int ia, ui
     return (ka > kb) || (ka == kb && ia < ib);
 }
 
+template<int ELEMS_PER_THREAD>
 static __global__ __launch_bounds__(256) void rdna3_topk_part(
         const float * __restrict__ src,
         uint32_t    * __restrict__ tmp_keys,
@@ -333,27 +337,29 @@ static __global__ __launch_bounds__(256) void rdna3_topk_part(
         const int ncols,
         const int k,
         const int n_blocks) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int nwarps    = 256 / warp_size;
+    static_assert(ELEMS_PER_THREAD >= 1 && ELEMS_PER_THREAD <= 32, "ELEMS_PER_THREAD must fit in uint32_t mask");
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = 256 / warp_size;
+    constexpr int block_elems = 256 * ELEMS_PER_THREAD;
 
-    const int bid  = blockIdx.x;
-    const int row  = blockIdx.y;
-    const int tid  = threadIdx.x;
-    const int lane = tid % warp_size;
-    const int warp = tid / warp_size;
+    const int bid    = blockIdx.x;
+    const int row    = blockIdx.y;
+    const int tid    = threadIdx.x;
+    const int lane   = tid % warp_size;
+    const int warp   = tid / warp_size;
+    const int base_c = bid * block_elems + tid;
 
     const float * row_src = src + (size_t) row * ncols;
-    uint32_t k_reg[4];
-    int      i_reg[4];
+    uint32_t k_reg[ELEMS_PER_THREAD];
+    uint32_t valid_mask = 0;
 #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        const int c = bid * 1024 + m * 256 + tid;
+    for (int m = 0; m < ELEMS_PER_THREAD; ++m) {
+        const int c = base_c + m * 256;
         if (c < ncols) {
             k_reg[m] = top_k_float_to_ordered(row_src[c]);
-            i_reg[m] = c;
+            valid_mask |= (1u << m);
         } else {
             k_reg[m] = 0;
-            i_reg[m] = -1;
         }
     }
 
@@ -363,13 +369,16 @@ static __global__ __launch_bounds__(256) void rdna3_topk_part(
 
     const size_t out_base = ((size_t) row * n_blocks + bid) * k;
     for (int r = 0; r < k; ++r) {
-        uint32_t bk = k_reg[0];
-        int      bi = i_reg[0];
+        uint32_t bk = 0;
+        int      bi = -1;
 #pragma unroll
-        for (int m = 1; m < 4; ++m) {
-            if (rdna3_topk_better(k_reg[m], i_reg[m], bk, bi)) {
-                bk = k_reg[m];
-                bi = i_reg[m];
+        for (int m = 0; m < ELEMS_PER_THREAD; ++m) {
+            if (valid_mask & (1u << m)) {
+                const int c = base_c + m * 256;
+                if (rdna3_topk_better(k_reg[m], c, bk, bi)) {
+                    bk = k_reg[m];
+                    bi = c;
+                }
             }
         }
 #pragma unroll
@@ -406,10 +415,13 @@ static __global__ __launch_bounds__(256) void rdna3_topk_part(
         }
         __syncthreads();
         const int win_i = s_win_i;
-#pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            if (i_reg[m] == win_i) {
-                i_reg[m] = -1;
+        if (win_i >= base_c) {
+            const int diff = win_i - base_c;
+            if ((diff & 255) == 0) {
+                const int wm = diff >> 8;
+                if (wm < ELEMS_PER_THREAD) {
+                    valid_mask &= ~(1u << wm);
+                }
             }
         }
     }
@@ -525,14 +537,33 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         return !s || s[0] != '0';
     }();
     if (fast_topk_en && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[device].cc) &&
-        k >= 1 && k <= 32 && nrows >= 1 && nrows <= 16 && ncols >= 4096 && ncols <= 262144) {
-        const int n_blocks = (int) ((ncols + 1023) / 1024);
-        const int M = n_blocks * (int) k;
-        if (M <= 4096) {
-            ggml_cuda_pool_alloc<uint32_t> tmp_keys(pool, (size_t) nrows * M);
-            ggml_cuda_pool_alloc<int>      tmp_idxs(pool, (size_t) nrows * M);
-            rdna3_topk_part<<<dim3((uint32_t) n_blocks, (uint32_t) nrows), 256, 0, stream>>>(
-                src0_d, tmp_keys.get(), tmp_idxs.get(), (int) ncols, (int) k, n_blocks);
+        k >= 1 && k <= 64 && nrows >= 1 && nrows <= 16 && ncols >= 4096 && ncols <= 262144) {
+        int elems_per_thread = 0;
+        int n_blocks = 0;
+        for (int ept : {4, 8, 16}) {
+            const int block_elems = 256 * ept;
+            const int nb = (int) ((ncols + block_elems - 1) / block_elems);
+            if (nb * (int) k <= 4096) {
+                elems_per_thread = ept;
+                n_blocks = nb;
+                break;
+            }
+        }
+        if (elems_per_thread > 0) {
+            const int M = n_blocks * (int) k;
+            const size_t tmp_elems = std::max<size_t>((size_t) nrows * M, (size_t) 6 * 4096);
+            ggml_cuda_pool_alloc<uint32_t> tmp_keys(pool, tmp_elems);
+            ggml_cuda_pool_alloc<int>      tmp_idxs(pool, tmp_elems);
+            if (elems_per_thread == 4) {
+                rdna3_topk_part<4><<<dim3((uint32_t) n_blocks, (uint32_t) nrows), 256, 0, stream>>>(
+                    src0_d, tmp_keys.get(), tmp_idxs.get(), (int) ncols, (int) k, n_blocks);
+            } else if (elems_per_thread == 8) {
+                rdna3_topk_part<8><<<dim3((uint32_t) n_blocks, (uint32_t) nrows), 256, 0, stream>>>(
+                    src0_d, tmp_keys.get(), tmp_idxs.get(), (int) ncols, (int) k, n_blocks);
+            } else {
+                rdna3_topk_part<16><<<dim3((uint32_t) n_blocks, (uint32_t) nrows), 256, 0, stream>>>(
+                    src0_d, tmp_keys.get(), tmp_idxs.get(), (int) ncols, (int) k, n_blocks);
+            }
             rdna3_topk_final<<<(uint32_t) nrows, 256, 0, stream>>>(
                 tmp_keys.get(), tmp_idxs.get(), dst_d, M, (int) k);
             return;

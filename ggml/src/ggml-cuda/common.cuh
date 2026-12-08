@@ -1664,7 +1664,7 @@ struct ggml_backend_cuda_context {
         static constexpr int MAX_ACTIVE  = 2064; // 512*4 + 8 tail + align
         static constexpr int HIST_BINS   = 4096; // 12-bit top-of-key histogram
         static constexpr int MAX_TIES    = 4096;
-        static constexpr int MAX_SLICES  = 1024; // B * H_q * split_k <= 1024 (e.g. 4 * 16 * 16 = 1024)
+        static constexpr int MAX_SLICES  = 2304; // B * H_q * split_k <= 2304 (e.g. 6 * 16 * 24 = 2304)
         static constexpr int HEAD_DIM    = 256;
 
         char     * base       = nullptr;

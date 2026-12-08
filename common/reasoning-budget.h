@@ -50,3 +50,6 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
 // Manually transition the reasoning budget sampler into the FORCING state.
 // Returns true if the transition occurred.
 bool common_reasoning_budget_force(struct llama_sampler * smpl);
+
+// True if applying this sampler for up to n_outputs tokens is guaranteed to be a no-op passthrough.
+bool common_reasoning_budget_is_passthrough(const struct llama_sampler * smpl, int32_t n_outputs);

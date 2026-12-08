@@ -62,6 +62,9 @@ bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl);
 // true if the effective sampler chain ends in a deterministic greedy tail (e.g. top_k=1)
 bool common_sampler_has_greedy_tail(const struct common_sampler * gsmpl);
 
+// > 0 if on-GPU exact top-K logit readback is sufficient for the next n_outputs tokens
+int32_t common_sampler_device_top_k(const struct common_sampler * gsmpl, int32_t n_outputs);
+
 // extended sampling implementation:
 //
 // - set logits

@@ -989,13 +989,32 @@ bool ggml_cuda_flash_attn_ext_rdna3_qsa_gqa8(ggml_backend_cuda_context & ctx, gg
     const int32_t H_q  = (int32_t) Q->ne[2];
     const int32_t H_kv = (int32_t) K->ne[2];
 
-    const int32_t max_sk_buf = sb.MAX_SLICES / (B * H_q);
+    static const bool wide_sk = []() {
+        const char * s = std::getenv("GGML_RDNA3_QSA_SPLITK_WIDE");
+        return !s || strcmp(s, "0") != 0;
+    }();
+    const int32_t eff_max_slices = wide_sk ? sb.MAX_SLICES : 1024;
+    const int32_t max_sk_buf = eff_max_slices / (B * H_q);
     if (max_sk_buf <= 0) {
         return false;
     }
     int32_t split_k = std::min<int32_t>(32, max_sk_buf);
-    if (B == 4 && H_kv == 2 && split_k > 16) {
-        split_k = 16; // 128 WGs across 84 CUs
+    if (H_kv == 2) {
+        if (!wide_sk) {
+            if (B == 4 && split_k > 16) {
+                split_k = 16; // 128 WGs across 84 CUs
+            }
+        } else {
+            if (B == 3 && split_k > 21) {
+                split_k = 21;
+            } else if (B == 4 && split_k > 20) {
+                split_k = 20; // 160 WGs across 84 CUs
+            } else if (B == 5 && split_k > 20) {
+                split_k = 20; // 200 WGs across 84 CUs
+            } else if (B == 6 && split_k > 24) {
+                split_k = 24; // 288 WGs across 84 CUs
+            }
+        }
     }
 
     const int64_t s01 = Q->nb[1] / sizeof(float);

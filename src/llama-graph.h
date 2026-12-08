@@ -917,7 +917,8 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
-    bool greedy_argmax_only = false;
+    bool    greedy_argmax_only = false;
+    int32_t logits_top_k       = 0;
 
     llm_graph_cb cb;
 
@@ -989,6 +990,7 @@ struct llm_graph_params {
 
         return
             greedy_argmax_only              == other.greedy_argmax_only              &&
+            logits_top_k                    == other.logits_top_k                    &&
             cparams.dflash2_compact_selector == other.cparams.dflash2_compact_selector &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1062,7 +1064,9 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
-    ggml_tensor * t_logits_argmax = nullptr; // [n_outputs] I32 on-GPU greedy argmax
+    ggml_tensor * t_logits_argmax    = nullptr; // [n_outputs] I32 on-GPU greedy argmax
+    ggml_tensor * t_logits_topk_ids  = nullptr; // [logits_top_k, n_outputs] I32 on-GPU top-K token IDs
+    ggml_tensor * t_logits_topk_vals = nullptr; // [logits_top_k, n_outputs] F32 on-GPU top-K logits
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1187,7 +1191,8 @@ struct llm_graph_context {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
-    const bool greedy_argmax_only;
+    const bool    greedy_argmax_only;
+    const int32_t logits_top_k;
 
     const llm_graph_cb & cb_func;
 
