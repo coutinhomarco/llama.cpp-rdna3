@@ -753,7 +753,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    const bool is_range_mask_in = (m->type == GGML_TYPE_I32 && m->ne[0] == 2);
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || is_range_mask_in);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -794,6 +795,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc     = ggml_cuda_info().devices[device].cc;
 
     if (n_embd == 128 && n_head == 64) {
+        GGML_ASSERT(m->type == GGML_TYPE_F16);
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
@@ -830,6 +832,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 32) {
+        GGML_ASSERT(m->type == GGML_TYPE_F16);
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
@@ -866,6 +869,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 16) {
+        GGML_ASSERT(m->type == GGML_TYPE_F16);
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;
@@ -902,6 +906,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
+        GGML_ASSERT(m->type == GGML_TYPE_F16);
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
@@ -968,6 +973,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
 #endif
         // a batch smaller than a token tile, use vector kernel
+        GGML_ASSERT(m->type == GGML_TYPE_F16);
         constexpr int K_VECS_PER_WARP = 8;
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
@@ -991,7 +997,9 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 }
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
+#ifndef GGML_USE_HIP
     GGML_UNUSED(device);
+#endif
 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -1016,6 +1024,19 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
         return false;
     }
+
+#ifdef GGML_USE_HIP
+    const bool is_range_mask = (m->type == GGML_TYPE_I32 && m->ne[0] == 2);
+    if (m->type != GGML_TYPE_F16 &&
+        !(is_range_mask && neq1 == 4 && neq2 >= 1 && neq2 <= 8 &&
+          GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[device].cc))) {
+        return false;
+    }
+#else
+    if (m->type != GGML_TYPE_F16) {
+        return false;
+    }
+#endif
 
     // alignment checks
     for (const ggml_tensor * t : {q, k}) {

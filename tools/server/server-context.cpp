@@ -4710,27 +4710,13 @@ private:
                         break;
                     }
                     const auto & t  = *slot.task;
-                    const auto & sp = t.params.sampling;
                     const bool slot_pure_greedy =
                         t.type == SERVER_TASK_TYPE_COMPLETION &&
                         t.need_sampling() &&
                         !slot.use_spec_rejection() &&
                         !slot.spec_is_replay &&
-                        sp.temp <= 0.0f &&
-                        sp.n_probs == 0 &&
-                        !sp.backend_sampling &&
-                        !sp.ignore_eos &&
-                        sp.grammar.empty() &&
-                        sp.grammar_triggers.empty() &&
-                        sp.logit_bias.empty() &&
-                        sp.penalty_repeat == 1.0f &&
-                        sp.penalty_freq == 0.0f &&
-                        sp.penalty_present == 0.0f &&
-                        sp.dry_multiplier == 0.0f &&
-                        sp.mirostat == 0 &&
-                        sp.adaptive_target < 0.0f &&
-                        sp.reasoning_budget_tokens < 0 &&
-                        !sp.reasoning_control;
+                        slot.smpl != nullptr &&
+                        common_sampler_is_pure_greedy(slot.smpl.get());
                     if (!slot_pure_greedy) {
                         use_fast_greedy = false;
                         break;

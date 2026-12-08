@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// true if the effective sampler chain is strictly equivalent to raw greedy argmax
+bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

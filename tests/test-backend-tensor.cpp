@@ -223,6 +223,39 @@ static bool test_tensor_n(ggml_backend_buffer_type_t buft) {
         }
     }
 
+    // Large copy followed by an overlapping small patch: later descriptor must win.
+    {
+        constexpr size_t n_elems = 262144; // 1 MiB of I32
+        ggml_init_params p = {};
+        p.mem_size = ggml_tensor_overhead() * 4;
+        p.no_alloc = true;
+        ggml_context_ptr lctx(ggml_init(p));
+        ggml_tensor * t_ov = ggml_new_tensor_1d(lctx.get(), GGML_TYPE_I32, n_elems);
+        ggml_backend_buffer_ptr ov_buf(ggml_backend_buft_alloc_buffer(
+            buft, ggml_backend_buft_get_alloc_size(buft, t_ov) + ggml_backend_buft_get_alignment(buft)));
+        if (!ov_buf) {
+            return false;
+        }
+        ggml_tallocr alloc = ggml_tallocr_new(ov_buf.get());
+        ggml_tallocr_alloc(&alloc, t_ov);
+
+        std::vector<int32_t> src_data(n_elems + 1, 17);
+        src_data[n_elems] = 42;
+        ggml_tensor * tensors[2]   = { t_ov, t_ov };
+        size_t        offsets[2]   = { 0, (n_elems - 1) * sizeof(int32_t) };
+        size_t        sizes[2]     = { n_elems * sizeof(int32_t), sizeof(int32_t) };
+        size_t        data_offs[2] = { 0, n_elems * sizeof(int32_t) };
+        for (int rep = 0; rep < 5; ++rep) {
+            ggml_backend_tensor_set_n(tensors, src_data.data(), offsets, sizes, data_offs, 2);
+            int32_t first_val = 0, last_val = 0;
+            ggml_backend_tensor_get(t_ov, &first_val, 0, sizeof(first_val));
+            ggml_backend_tensor_get(t_ov, &last_val, (n_elems - 1) * sizeof(int32_t), sizeof(last_val));
+            if (first_val != 17 || last_val != 42) {
+                return false;
+            }
+        }
+    }
+
     {
         uint8_t expected[24], out[24] = {};
         memset(expected, 0x5A, sizeof(expected));

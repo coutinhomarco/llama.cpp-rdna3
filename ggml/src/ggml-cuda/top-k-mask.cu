@@ -505,6 +505,7 @@ static __global__ __launch_bounds__(256, 4) void rdna3_qsa_topk_hist_kernel(
         }
     }
     __threadfence();
+    __syncthreads();
 
     if (tid == 0) {
         const uint32_t prev = __hip_atomic_fetch_add(&g_done[b], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -687,6 +688,7 @@ static __global__ __launch_bounds__(256, 4) void rdna3_qsa_topk_emit_kernel(
         }
     }
     __threadfence();
+    __syncthreads();
 
     __shared__ int s_last;
     if (tid == 0) {

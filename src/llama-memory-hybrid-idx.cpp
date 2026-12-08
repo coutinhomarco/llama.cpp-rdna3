@@ -423,11 +423,26 @@ bool llama_memory_hybrid_idx::has_dev_kpool() const {
     }
     if (!kpool_dev) {
         ggml_backend_buffer_type_t dev_buft = nullptr;
-        for (const auto & kv : mem_idx->memory_breakdown()) {
-            if (kv.first && !ggml_backend_buft_is_host(kv.first) && kv.second > 0) {
-                dev_buft = kv.first;
-                break;
+        {
+            const size_t psize = ggml_tensor_overhead() * 8;
+            std::vector<uint8_t> pbuf(psize);
+            ggml_init_params pp = { psize, pbuf.data(), true };
+            ggml_context * pctx = ggml_init(pp);
+            ggml_tensor * pq = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, 128, 4, 1, 1);
+            ggml_tensor * pk = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 128, 1, 4, 1);
+            ggml_tensor * pw = ggml_new_tensor_4d(pctx, GGML_TYPE_F32,   4, 1, 1, 1);
+            ggml_tensor * pm = ggml_new_tensor_4d(pctx, GGML_TYPE_I32,   2, 1, 1, 1);
+            ggml_tensor * pop = ggml_lightning_indexer(pctx, pq, pk, pw, pm);
+            for (const auto & kv : mem_idx->memory_breakdown()) {
+                if (kv.first && !ggml_backend_buft_is_host(kv.first) && kv.second > 0) {
+                    ggml_backend_dev_t dev = ggml_backend_buft_get_device(kv.first);
+                    if (dev && ggml_backend_dev_supports_op(dev, pop)) {
+                        dev_buft = kv.first;
+                        break;
+                    }
+                }
             }
+            ggml_free(pctx);
         }
         if (!dev_buft) {
             return false;

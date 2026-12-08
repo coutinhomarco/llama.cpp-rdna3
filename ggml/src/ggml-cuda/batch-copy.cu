@@ -183,6 +183,8 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         size_t idx;
         size_t stage_off;
         size_t sz;
+        uintptr_t dst_lo;
+        uintptr_t dst_hi;
     };
     std::vector<pending_copy> chunk;
     chunk.reserve(std::min(n_tensors, hip_batch_copy_stage::MAX_DESCS));
@@ -231,12 +233,21 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
             continue;
         }
+        const uintptr_t dst_lo = to_host ? (uintptr_t) data[i] : (uintptr_t) tensors[i]->data + offsets[i];
+        const uintptr_t dst_hi = dst_lo + sz;
+        bool overlaps_pending = false;
+        for (const auto & pc : chunk) {
+            if (dst_lo < pc.dst_hi && pc.dst_lo < dst_hi) {
+                overlaps_pending = true;
+                break;
+            }
+        }
         const size_t aligned_sz = (sz + 15u) & ~size_t(15u);
-        if (cur_off + aligned_sz > hip_batch_copy_stage::CHUNK_BYTES || chunk.size() >= hip_batch_copy_stage::MAX_DESCS) {
+        if (overlaps_pending || cur_off + aligned_sz > hip_batch_copy_stage::CHUNK_BYTES || chunk.size() >= hip_batch_copy_stage::MAX_DESCS) {
             flush_chunk();
             cur_off = 0;
         }
-        chunk.push_back({ i, cur_off, sz });
+        chunk.push_back({ i, cur_off, sz, dst_lo, dst_hi });
         cur_off += aligned_sz;
     }
     flush_chunk();

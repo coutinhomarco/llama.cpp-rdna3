@@ -125,6 +125,8 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    bool is_pure_greedy = false;
+
     void reset() {
         prev.clear();
 
@@ -335,6 +337,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    bool has_logit_bias = false;
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -345,10 +348,13 @@ struct common_sampler * common_sampler_init(
         }
 
         if (!merged.empty()) {
+            has_logit_bias = true;
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
     }
 
+    bool greedy_tail = false;
+    bool has_non_greedy_filter = false;
     if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
@@ -378,15 +384,22 @@ struct common_sampler * common_sampler_init(
                     samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_XTC:
+                    if (params.xtc_probability > 0.0f) {
+                        has_non_greedy_filter = true;
+                    }
                     samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
                     break;
                 case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                    if (params.typ_p < 1.0f) {
+                        has_non_greedy_filter = true;
+                    }
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
                     samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
+                    has_non_greedy_filter = true;
                     samplers.push_back(llama_sampler_init_infill(vocab));
                     break;
                 case COMMON_SAMPLER_TYPE_PENALTIES:
@@ -397,6 +410,7 @@ struct common_sampler * common_sampler_init(
                     // a single token, so we will add `dist` at the end of the chain by default,
                     // unless the user specifically included `adaptive-p`. we set this flag here
                     // so we know to add the sampler at the very end.
+                    has_non_greedy_filter = true;
                     use_adaptive_p = true;
                     break;
                 default:
@@ -411,6 +425,7 @@ struct common_sampler * common_sampler_init(
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+            greedy_tail = greedy;
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
         }
     } else if (params.mirostat == 1) {
@@ -439,6 +454,24 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    const bool is_pure_greedy =
+        !grmr &&
+        !rbudget &&
+        !params.backend_sampling &&
+        !params.ignore_eos &&
+        params.n_probs == 0 &&
+        !has_logit_bias &&
+        !has_non_greedy_filter &&
+        greedy_tail &&
+        params.mirostat == 0 &&
+        params.adaptive_target < 0.0f &&
+        params.temp <= 0.0f &&
+        params.dynatemp_range == 0.0f &&
+        params.penalty_repeat == 1.0f &&
+        params.penalty_freq == 0.0f &&
+        params.penalty_present == 0.0f &&
+        params.dry_multiplier == 0.0f;
+
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
@@ -448,7 +481,8 @@ struct common_sampler * common_sampler_init(
         /* .cur     = */ {},
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .rng            = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .is_pure_greedy = */ is_pure_greedy,
     };
 
     return result;
@@ -531,8 +565,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
-        /* .rng     = */ gsmpl->rng,
+        /* .cur_p          = */ gsmpl->cur_p,
+        /* .rng            = */ gsmpl->rng,
+        /* .is_pure_greedy = */ gsmpl->is_pure_greedy,
     };
 }
 
@@ -553,8 +588,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
-    dst->rng        = src->rng;
-    dst->t_total_us = src->t_total_us;
+    dst->rng            = src->rng;
+    dst->is_pure_greedy = src->is_pure_greedy;
+    dst->t_total_us     = src->t_total_us;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -611,6 +647,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->is_pure_greedy;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -624,8 +664,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    // On-GPU greedy argmax fast-path (only active when caller verified pure greedy with no grammar/penalties/probs)
-    {
+    // On-GPU greedy argmax fast-path (only active when caller and effective chain verified pure greedy)
+    if (gsmpl->is_pure_greedy) {
         const llama_token fast_id = llama_get_greedy_argmax_ith(ctx, idx);
         if (fast_id != LLAMA_TOKEN_NULL) {
             return fast_id;
