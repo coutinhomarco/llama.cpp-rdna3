@@ -941,6 +941,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #ifdef AMD_WMMA_AVAILABLE
     // On RDNA3, v_wmma*(+0.0h, -x) shifts accumulator rounding by -1 ULP; zero masked-out V rows so stale VRAM cannot leak.
     uint64_t kv_live_mask = ~uint64_t(0);
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    bool any_mixed = false;
+#endif
     if (mask_h != nullptr) {
         static_assert(nbatch_fa <= 64, "kv_live_mask assumes nbatch_fa <= 64");
         kv_live_mask = 0;
@@ -948,16 +951,26 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
             const int i = i0 + threadIdx.x;
             bool live = false;
+            bool all_vis = true;
             if (i < nbatch_fa && (!oob_check || i < k_VKQ_sup)) {
 #pragma unroll
                 for (int j = 0; j < ncols1; ++j) {
-                    if ((__half_as_ushort(tile_mask[j*(nbatch_fa + 8) + i]) & 0x7C00) != 0x7C00) {
-                        live = true;
+                    const bool vis_ij = (__half_as_ushort(tile_mask[j*(nbatch_fa + 8) + i]) & 0x7C00) != 0x7C00;
+                    live |= vis_ij;
+                    if constexpr (ncols1 > 1) {
+                        if (jt*ncols1 + j < int(ne01.z)) {
+                            all_vis &= vis_ij;
+                        }
                     }
                 }
             }
             const uint32_t m32 = uint32_t(__ballot(live));
             kv_live_mask |= uint64_t(m32) << i0;
+#if defined(AMD_WMMA_256B_AVAILABLE)
+            if constexpr (ncols1 > 1) {
+                any_mixed |= (__ballot(live && !all_vis) != 0);
+            }
+#endif
         }
         if (kv_live_mask == 0) {
             if constexpr (nstages <= 1) {
@@ -1007,7 +1020,52 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
         const int tile_V_offset_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? 0 : i0_start/2;
 
-#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+#if defined(AMD_WMMA_256B_AVAILABLE)
+        // When a tile has mixed query visibility (any_mixed), run 2 branchless passes per (i_VKQ_0, k00):
+        // pass 0 accumulates non-negative V (A_pos, sign=0) and flips acc; pass 1 accumulates |negative V|
+        // (A_neg, sign=0) and flips acc back. On RDNA3, (+0.0h)*(+finite) == +0.0h bit-identically,
+        // eliminating the -1 ULP rounding leak from masked negative V rows with zero extra VGPR spills.
+        const int n_v_passes = (ncols1 > 1 && any_mixed) ? 2 : 1;
+        const uint32_t zero_neg = (ncols1 > 1 && any_mixed) ? 0x80008000u : 0u;
+        const uint32_t acc_xor  = (ncols1 > 1 && any_mixed) ? (std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]> ? 0x80008000u : 0x80000000u) : 0u;
+#pragma unroll
+        for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
+            static_assert((nbatch_fa/2) % (np*T_A_VKQ::J) == 0, "bad loop size");
+            T_C_VKQ & acc = VKQ_C[i_VKQ_0/T_A_VKQ::I];
+#pragma unroll
+            for (int k00 = 0; k00 < nbatch_fa/2; k00 += np*T_A_VKQ::J) {
+                const int k0 = k00 + (threadIdx.y % np)*T_A_VKQ::J;
+                const int v_off = tile_V_offset_i + 2*k0*stride_tile_V + (i_VKQ_0 - i0_start)/2;
+#pragma unroll 1
+                for (int v_pass = 0; v_pass < n_v_passes; ++v_pass) {
+                    const uint32_t sign_xor = (ncols1 > 1 && v_pass != 0) ? 0x80008000u : 0u;
+                    T_A_VKQ A; // Transposed in SRAM but not in registers, gets transposed on load.
+                    load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V, v_off);
+                    if constexpr (ncols1 > 1) {
+#pragma unroll
+                        for (int l = 0; l < T_A_VKQ::ne; ++l) {
+                            uint32_t u;
+                            __builtin_memcpy(&u, &A.x[l], sizeof(u));
+                            u ^= sign_xor;
+                            const uint32_t s = u & zero_neg;
+                            u &= ~((s - (s >> 15)) | s);
+                            __builtin_memcpy(&A.x[l], &u, sizeof(u));
+                        }
+                    }
+                    mma(acc, A, B[k00/(np*T_A_VKQ::J)]);
+                    if constexpr (ncols1 > 1) {
+#pragma unroll
+                        for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                            uint32_t u;
+                            __builtin_memcpy(&u, &acc.x[l], sizeof(u));
+                            u ^= acc_xor;
+                            __builtin_memcpy(&acc.x[l], &u, sizeof(u));
+                        }
+                    }
+                }
+            }
+        }
+#elif defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #pragma unroll
         for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
             static_assert((nbatch_fa/2) % (np*T_A_VKQ::J) == 0, "bad loop size");

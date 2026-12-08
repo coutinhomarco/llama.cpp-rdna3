@@ -595,9 +595,11 @@ struct server_slot {
         return !!spec;
     }
 
-    // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+    // when the target is deterministic (temp <= 0 or a greedy-tail chain such as top_k=1),
+    // rejection sampling reduces to sample-and-match and greedy drafting maximizes acceptance
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && task->params.sampling.temp > 0.0f &&
+            (!smpl || !common_sampler_has_greedy_tail(smpl.get()));
     }
 
     void add_token(const completion_token_output & token) {

@@ -285,8 +285,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 if (cells[i].pos >= 0) {
                     used--;
                 }
-                cells[i].pos = -1;
-                cells[i].src = -1;
+                cells[i].pos     = -1;
+                cells[i].src     = -1;
+                cells[i].rs_max  =  0;
+                cells[i].rs_pend =  0;
+                cells[i].rs_rep  =  0;
                 if (new_head == size) {
                     new_head = i;
                 }
@@ -972,7 +975,10 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
             }
 
             if (rs_replay) {
-                io.write(&cell.rs_pend, sizeof(cell.rs_pend));
+                GGML_ASSERT(cell.rs_pend <= 0xFFFFu && cell.rs_max <= 0xFFFFu);
+                GGML_ASSERT(cell.rs_max == 0 || cell.rs_max < cell.rs_pend);
+                const uint32_t rs_meta = (cell.rs_max << 16) | cell.rs_pend;
+                io.write(&rs_meta, sizeof(rs_meta));
             }
         }
     }
@@ -1108,6 +1114,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
 
         std::vector<uint32_t> rs_pend(cell_count, 0);
+        std::vector<uint32_t> rs_max(cell_count, 0);
 
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
@@ -1122,7 +1129,17 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
             }
 
             if (rs_replay) {
-                io.read(&rs_pend[i], sizeof(rs_pend[i]));
+                uint32_t rs_meta = 0;
+                io.read(&rs_meta, sizeof(rs_meta));
+                const uint32_t pend = rs_meta & 0xFFFFu;
+                const uint32_t rmax = rs_meta >> 16;
+                if (pend > n_rs_seq + 1 || (rmax > 0 && rmax >= pend)) {
+                    LLAMA_LOG_ERROR("%s: invalid rs_replay metadata (rs_pend=%u, rs_max=%u, n_rs_seq=%u)\n",
+                            __func__, pend, rmax, n_rs_seq);
+                    return false;
+                }
+                rs_pend[i] = pend;
+                rs_max[i]  = rmax;
             }
 
             ubatch.pos[i] = pos;
@@ -1145,7 +1162,8 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
         for (uint32_t i = 0; i < cell_count; ++i) {
             cells[head + i].rs_pend = rs_pend[i];
-            cells[head + i].rs_max  = 0;
+            cells[head + i].rs_max  = rs_max[i];
+            cells[head + i].rs_rep  = 0;
         }
     } else {
         // whole KV cache restore
@@ -1188,7 +1206,18 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
             }
 
             if (rs_replay) {
-                io.read(&cell.rs_pend, sizeof(cell.rs_pend));
+                uint32_t rs_meta = 0;
+                io.read(&rs_meta, sizeof(rs_meta));
+                const uint32_t pend = rs_meta & 0xFFFFu;
+                const uint32_t rmax = rs_meta >> 16;
+                if (pend > n_rs_seq + 1 || (rmax > 0 && rmax >= pend)) {
+                    LLAMA_LOG_ERROR("%s: invalid rs_replay metadata (rs_pend=%u, rs_max=%u, n_rs_seq=%u)\n",
+                            __func__, pend, rmax, n_rs_seq);
+                    return false;
+                }
+                cell.rs_pend = pend;
+                cell.rs_max  = rmax;
+                cell.rs_rep  = 0;
             }
         }
 
@@ -1393,6 +1422,21 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         if (p_l[il] != nullptr) {
             const size_t p_size_row = p_l[il]->nb[1];
             ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+        }
+
+        if (spk_l[il] != nullptr) {
+            const size_t spk_size_row = spk_l[il]->nb[2];
+            ggml_backend_tensor_memset(spk_l[il], 0, cell_head * spk_size_row, cell_count * spk_size_row);
+        }
+
+        if (spv_l[il] != nullptr) {
+            const size_t spv_size_row = spv_l[il]->nb[2];
+            ggml_backend_tensor_memset(spv_l[il], 0, cell_head * spv_size_row, cell_count * spv_size_row);
+        }
+
+        if (spgb_l[il] != nullptr) {
+            const size_t spgb_size_row = spgb_l[il]->nb[2];
+            ggml_backend_tensor_memset(spgb_l[il], 0, cell_head * spgb_size_row, cell_count * spgb_size_row);
         }
     }
 }

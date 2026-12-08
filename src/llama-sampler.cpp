@@ -1823,6 +1823,15 @@ static bool llama_sampler_min_p_backend_init(
     auto * sctx = (llama_sampler_min_p *) smpl->ctx;
     GGML_UNUSED(n_outputs_max_per_seq);
 
+    // The backend filter enforces an inclusive logit >= max_logit + log(p) cutoff,
+    // which guarantees at least 1 retained candidate for finite logits when 0 < p <= 1.
+    // Configurations requiring min_keep > 1 or p > 1.0 fall back to the host filter
+    // to preserve exact candidate-count enforcement and descending-sort tie/order parity.
+    if (!(sctx->p > 0.0f && sctx->p <= 1.0f) || sctx->min_keep > 1) {
+        sctx->init(false);
+        return false;
+    }
+
     const bool res = llama_sampler_backend_support(smpl, buft);
 
     sctx->init(res);
@@ -1853,11 +1862,16 @@ static void llama_sampler_min_p_backend_apply(
     ggml_set_name(threshold, "min_p_threshold");
 
     // Subtract the threshold from logits.
+    // Note: ggml_sub requires src1 to be repeatable to src0, so we compute
+    // -(logits - threshold) rather than (threshold - logits).
     struct ggml_tensor * sub = ggml_sub(ctx, logits, threshold);
 
-    // Create a mask where logits below the threshold are 0 (discard),
-    // and others are 1 (keep).
-    struct ggml_tensor * mask = ggml_step(ctx, sub);
+    // Create an inclusive mask: 1 where logits >= threshold, 0 where logits < threshold.
+    // ggml_step(x) is strict (x > 0), so step(-(logits - threshold)) is 1 iff logits < threshold.
+    struct ggml_tensor * below = ggml_step(ctx, ggml_neg(ctx, sub));
+    ggml_set_name(below, "min_p_below");
+
+    struct ggml_tensor * mask = ggml_scale_bias(ctx, below, -1.0f, 1.0f);
     ggml_set_name(mask, "min_p_mask");
 
     // Apply -INFINITY bias for masked-out tokens
@@ -2458,10 +2472,30 @@ struct llama_sampler_mirostat {
     float mu;
 
     std::mt19937    rng;
+    std::vector<std::pair<llama_token, float>> pending_probs;
 };
 
 static const char * llama_sampler_mirostat_name(const struct llama_sampler * /*smpl*/) {
     return "mirostat";
+}
+
+static void llama_sampler_mirostat_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_mirostat *) smpl->ctx;
+
+    for (const auto & cand : ctx->pending_probs) {
+        if (cand.first == token) {
+            if (cand.second > 0.0f) {
+                const float observed_surprise = -log2f(cand.second);
+                const float e = observed_surprise - ctx->tau;
+
+                // Update mu using the learning rate and error
+                ctx->mu = ctx->mu - ctx->eta * e;
+            }
+            break;
+        }
+    }
+
+    ctx->pending_probs.clear();
 }
 
 static void llama_sampler_mirostat_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
@@ -2493,11 +2527,10 @@ static void llama_sampler_mirostat_apply(struct llama_sampler * smpl, llama_toke
 
     cur_p->selected = idx;
 
-    float observed_surprise = -log2f(cur_p->data[idx].p);
-    float e = observed_surprise - ctx->tau;
-
-    // Update mu using the learning rate and error
-    ctx->mu = ctx->mu - ctx->eta * e;
+    ctx->pending_probs.resize(cur_p->size);
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        ctx->pending_probs[i] = { cur_p->data[i].id, cur_p->data[i].p };
+    }
 }
 
 static struct llama_sampler * llama_sampler_mirostat_clone(const struct llama_sampler * smpl) {
@@ -2508,8 +2541,10 @@ static struct llama_sampler * llama_sampler_mirostat_clone(const struct llama_sa
     {
         auto * result_ctx = (llama_sampler_mirostat *) result->ctx;
 
-        result_ctx->mu  = ctx->mu;
-        result_ctx->rng = ctx->rng;
+        result_ctx->seed_cur      = ctx->seed_cur;
+        result_ctx->mu            = ctx->mu;
+        result_ctx->rng           = ctx->rng;
+        result_ctx->pending_probs = ctx->pending_probs;
     }
 
     return result;
@@ -2520,6 +2555,7 @@ static void llama_sampler_mirostat_reset(struct llama_sampler * smpl) {
     ctx->mu = 2.0f*ctx->tau;
     ctx->seed_cur = get_rng_seed(ctx->seed);
     ctx->rng.seed(ctx->seed_cur);
+    ctx->pending_probs.clear();
 }
 
 static void llama_sampler_mirostat_free(struct llama_sampler * smpl) {
@@ -2528,7 +2564,7 @@ static void llama_sampler_mirostat_free(struct llama_sampler * smpl) {
 
 static struct llama_sampler_i llama_sampler_mirostat_i = {
     /* .name              = */ llama_sampler_mirostat_name,
-    /* .accept            = */ nullptr,
+    /* .accept            = */ llama_sampler_mirostat_accept,
     /* .apply             = */ llama_sampler_mirostat_apply,
     /* .reset             = */ llama_sampler_mirostat_reset,
     /* .clone             = */ llama_sampler_mirostat_clone,
@@ -2553,8 +2589,9 @@ struct llama_sampler * llama_sampler_init_mirostat(int32_t n_vocab, uint32_t see
             /* .tau      = */ tau,
             /* .eta      = */ eta,
             /* .m        = */ m,
-            /* .mu       = */ 2.0f*tau,
-            /* .rng      = */ std::mt19937(seed_cur),
+            /* .mu            = */ 2.0f*tau,
+            /* .rng           = */ std::mt19937(seed_cur),
+            /* .pending_probs = */ {},
         }
     );
 }
@@ -2571,10 +2608,30 @@ struct llama_sampler_mirostat_v2 {
     float mu;
 
     std::mt19937 rng;
+    std::vector<std::pair<llama_token, float>> pending_probs;
 };
 
 static const char * llama_sampler_mirostat_v2_name(const struct llama_sampler * /*smpl*/) {
     return "mirostat-v2";
+}
+
+static void llama_sampler_mirostat_v2_accept(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (llama_sampler_mirostat_v2 *) smpl->ctx;
+
+    for (const auto & cand : ctx->pending_probs) {
+        if (cand.first == token) {
+            if (cand.second > 0.0f) {
+                const float observed_surprise = -log2f(cand.second);
+                const float e = observed_surprise - ctx->tau;
+
+                // Update mu using the learning rate and error
+                ctx->mu = ctx->mu - ctx->eta * e;
+            }
+            break;
+        }
+    }
+
+    ctx->pending_probs.clear();
 }
 
 static void llama_sampler_mirostat_v2_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
@@ -2598,11 +2655,10 @@ static void llama_sampler_mirostat_v2_apply(struct llama_sampler * smpl, llama_t
 
     cur_p->selected = idx;
 
-    float observed_surprise = -log2f(cur_p->data[idx].p);
-    float e = observed_surprise - ctx->tau;
-
-    // Update mu using the learning rate and error
-    ctx->mu = ctx->mu - ctx->eta * e;
+    ctx->pending_probs.resize(cur_p->size);
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        ctx->pending_probs[i] = { cur_p->data[i].id, cur_p->data[i].p };
+    }
 }
 
 static void llama_sampler_mirostat_v2_reset(struct llama_sampler * smpl) {
@@ -2610,6 +2666,7 @@ static void llama_sampler_mirostat_v2_reset(struct llama_sampler * smpl) {
     ctx->mu = 2.0f*ctx->tau;
     ctx->seed_cur = get_rng_seed(ctx->seed);
     ctx->rng.seed(ctx->seed_cur);
+    ctx->pending_probs.clear();
 }
 
 static struct llama_sampler * llama_sampler_mirostat_v2_clone(const struct llama_sampler * smpl) {
@@ -2621,8 +2678,10 @@ static struct llama_sampler * llama_sampler_mirostat_v2_clone(const struct llama
     {
         auto * result_ctx = (llama_sampler_mirostat_v2 *) result->ctx;
 
-        result_ctx->mu  = ctx->mu;
-        result_ctx->rng = ctx->rng;
+        result_ctx->seed_cur      = ctx->seed_cur;
+        result_ctx->mu            = ctx->mu;
+        result_ctx->rng           = ctx->rng;
+        result_ctx->pending_probs = ctx->pending_probs;
     }
 
     return result;
@@ -2634,7 +2693,7 @@ static void llama_sampler_mirostat_v2_free(struct llama_sampler * smpl) {
 
 static struct llama_sampler_i llama_sampler_mirostat_v2_i = {
     /* .name              = */ llama_sampler_mirostat_v2_name,
-    /* .accept            = */ nullptr,
+    /* .accept            = */ llama_sampler_mirostat_v2_accept,
     /* .apply             = */ llama_sampler_mirostat_v2_apply,
     /* .reset             = */ llama_sampler_mirostat_v2_reset,
     /* .clone             = */ llama_sampler_mirostat_v2_clone,
@@ -2656,8 +2715,9 @@ struct llama_sampler * llama_sampler_init_mirostat_v2(uint32_t seed, float tau, 
             /* .seed_cur = */ seed_cur,
             /* .tau      = */ tau,
             /* .eta      = */ eta,
-            /* .mu       = */ 2.0f*tau,
-            /* .rng      = */ std::mt19937(seed_cur),
+            /* .mu            = */ 2.0f*tau,
+            /* .rng           = */ std::mt19937(seed_cur),
+            /* .pending_probs = */ {},
         }
     );
 }

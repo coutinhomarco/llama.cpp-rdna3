@@ -126,6 +126,7 @@ struct common_sampler {
     std::mt19937 rng;
 
     bool is_pure_greedy = false;
+    bool greedy_tail    = false;
 
     void reset() {
         prev.clear();
@@ -483,6 +484,7 @@ struct common_sampler * common_sampler_init(
         // mix it, the chain and the draft are seeded from this one too
         /* .rng            = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
         /* .is_pure_greedy = */ is_pure_greedy,
+        /* .greedy_tail    = */ greedy_tail,
     };
 
     return result;
@@ -568,6 +570,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p          = */ gsmpl->cur_p,
         /* .rng            = */ gsmpl->rng,
         /* .is_pure_greedy = */ gsmpl->is_pure_greedy,
+        /* .greedy_tail    = */ gsmpl->greedy_tail,
     };
 }
 
@@ -590,6 +593,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng            = src->rng;
     dst->is_pure_greedy = src->is_pure_greedy;
+    dst->greedy_tail    = src->greedy_tail;
     dst->t_total_us     = src->t_total_us;
 }
 
@@ -649,6 +653,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 
 bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl) {
     return gsmpl && gsmpl->is_pure_greedy;
+}
+
+bool common_sampler_has_greedy_tail(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->greedy_tail;
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
@@ -793,6 +801,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
+    if (gsmpl->greedy_tail) {
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
@@ -851,6 +865,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
             result.push_back(draft[i]);
+            // do not accept draft tokens after an EOG - they are not output but would stay in the context
+            // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
+            if (llama_vocab_is_eog(vocab, draft[i]) && i + 1 < draft.size()) {
+                break;
+            }
             continue;
         }
 

@@ -58,6 +58,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // true if the effective sampler chain is strictly equivalent to raw greedy argmax
 bool common_sampler_is_pure_greedy(const struct common_sampler * gsmpl);
 
+// true if the effective sampler chain ends in a deterministic greedy tail (e.g. top_k=1)
+bool common_sampler_has_greedy_tail(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits
