@@ -1995,14 +1995,12 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
 struct ggml_hip_tuned_gemm_entry {
     int m, n, k;
     bool is_bf16;
+    bool f32_out;
     int32_t sol_id;
 };
 
 static int32_t ggml_hip_lookup_rocblas_sol(int m, int n, int k, ggml_type comp_type, bool f32_out) {
     if (comp_type != GGML_TYPE_F16 && comp_type != GGML_TYPE_BF16) {
-        return 0;
-    }
-    if (comp_type == GGML_TYPE_F16 && f32_out) {
         return 0;
     }
     const bool is_bf16 = (comp_type == GGML_TYPE_BF16);
@@ -2020,56 +2018,56 @@ static int32_t ggml_hip_lookup_rocblas_sol(int m, int n, int k, ggml_type comp_t
     }
     static const ggml_hip_tuned_gemm_entry k_table[] = {
         // N=512
-        {8192, 512, 2048, false, -1140856061},
-        {8192, 512,  256, false, -1140856095},
-        {2048, 512, 4096, false, -1140856092},
-        {2048, 512,  512, false, -1140856097},
-        { 512, 512, 2048, false, -1140856097},
-        { 260, 512, 8192, false, -1140856079},
-        { 128, 512, 2048, false, -1140856045},
-        {  64, 512, 2048, false, -1140856045},
-        {2048, 512, 2048, true,         -610},
-        { 512, 512, 2048, true,         -610},
-        { 128, 512, 2048, true,         -610},
+        {8192, 512, 2048, false, false, -1140856061},
+        {8192, 512,  256, false, false, -1140856095},
+        {2048, 512, 4096, false, false, -1140856092},
+        {2048, 512,  512, false, false, -1140856097},
+        { 512, 512, 2048, false, false, -1140856097},
+        { 260, 512, 8192, false, false, -1140856079},
+        { 128, 512, 2048, false, false, -1140856045},
+        {  64, 512, 2048, false, false, -1140856045},
+        {2048, 512, 2048, true,  true,         -610},
+        { 512, 512, 2048, true,  true,         -610},
+        { 128, 512, 2048, true,  true,         -610},
         // N=256
-        {8192, 256, 2048, false, -1140856069},
-        {8192, 256,  256, false, -1140856096},
-        {2048, 256, 4096, false, -1140856069},
-        {2048, 256,  512, false, -1140856074},
-        { 512, 256, 2048, false, -1140856093},
-        { 260, 256, 8192, false, -1140856053},
-        { 128, 256, 2048, false, -1140856045},
-        {  64, 256, 2048, false, -1140856057},
-        {2048, 256, 2048, true,         -610},
-        { 512, 256, 2048, true,         -610},
-        { 128, 256, 2048, true,         -610},
+        {8192, 256, 2048, false, false, -1140856069},
+        {8192, 256,  256, false, false, -1140856096},
+        {2048, 256, 4096, false, false, -1140856069},
+        {2048, 256,  512, false, false, -1140856074},
+        { 512, 256, 2048, false, false, -1140856093},
+        { 260, 256, 8192, false, false, -1140856053},
+        { 128, 256, 2048, false, false, -1140856045},
+        {  64, 256, 2048, false, false, -1140856057},
+        {2048, 256, 2048, true,  true,         -610},
+        { 512, 256, 2048, true,  true,         -610},
+        { 128, 256, 2048, true,  true,         -610},
         // N=128
-        {8192, 128, 2048, false, -1140856071},
-        {8192, 128,  256, false, -1140856092},
-        {2048, 128, 4096, false, -1140856097},
-        {2048, 128,  512, false, -1140856094},
-        { 512, 128, 2048, false, -1140856045},
-        { 260, 128, 8192, false, -1140856046},
-        { 128, 128, 2048, false, -1140856057},
-        {  64, 128, 2048, false, -1140856045},
-        {2048, 128, 2048, true,         -610},
-        { 512, 128, 2048, true,         -610},
-        { 128, 128, 2048, true,         -610},
+        {8192, 128, 2048, false, false, -1140856071},
+        {8192, 128,  256, false, false, -1140856092},
+        {2048, 128, 4096, false, false, -1140856097},
+        {2048, 128,  512, false, false, -1140856094},
+        { 512, 128, 2048, false, false, -1140856045},
+        { 260, 128, 8192, false, false, -1140856046},
+        { 128, 128, 2048, false, false, -1140856057},
+        {  64, 128, 2048, false, false, -1140856045},
+        {2048, 128, 2048, true,  true,         -610},
+        { 512, 128, 2048, true,  true,         -610},
+        { 128, 128, 2048, true,  true,         -610},
         // N=64
-        {8192,  64, 2048, false, -1140856069},
-        {8192,  64,  256, false, -1140856079},
-        {2048,  64, 4096, false, -1140856092},
-        {2048,  64,  512, false, -1140856089},
-        { 512,  64, 2048, false, -1140856040},
-        { 260,  64, 8192, false, -1140856036},
-        { 128,  64, 2048, false, -1140856046},
-        {  64,  64, 2048, false, -1140856050},
-        {2048,  64, 2048, true,         -610},
-        { 512,  64, 2048, true,         -610},
-        { 128,  64, 2048, true,         -610},
+        {8192,  64, 2048, false, false, -1140856069},
+        {8192,  64,  256, false, false, -1140856079},
+        {2048,  64, 4096, false, false, -1140856092},
+        {2048,  64,  512, false, false, -1140856089},
+        { 512,  64, 2048, false, false, -1140856040},
+        { 260,  64, 8192, false, false, -1140856036},
+        { 128,  64, 2048, false, false, -1140856046},
+        {  64,  64, 2048, false, false, -1140856050},
+        {2048,  64, 2048, true,  true,         -610},
+        { 512,  64, 2048, true,  true,         -610},
+        { 128,  64, 2048, true,  true,         -610},
     };
     for (const auto & e : k_table) {
-        if (e.m == m && e.n == n && e.k == k && e.is_bf16 == is_bf16) {
+        if (e.m == m && e.n == n && e.k == k && e.is_bf16 == is_bf16 && e.f32_out == f32_out) {
             return e.sol_id;
         }
     }
@@ -2093,8 +2091,8 @@ static bool ggml_hip_try_rocblas_tuned(
     rocblas_handle rb_h = rb_handles[device];
     rocblas_set_stream(rb_h, stream);
     const rocblas_datatype dt_ab = (comp_type == GGML_TYPE_BF16) ? rocblas_datatype_bf16_r : rocblas_datatype_f16_r;
-    const rocblas_datatype dt_cd = (comp_type == GGML_TYPE_BF16) ? rocblas_datatype_f32_r  : rocblas_datatype_f16_r;
-    const rocblas_datatype dt_cp = (comp_type == GGML_TYPE_BF16) ? rocblas_datatype_f32_r  : rocblas_datatype_f16_r;
+    const rocblas_datatype dt_cd = f32_out ? rocblas_datatype_f32_r : dt_ab;
+    const rocblas_datatype dt_cp = (comp_type == GGML_TYPE_BF16 || f32_out) ? rocblas_datatype_f32_r : rocblas_datatype_f16_r;
     const rocblas_status st = rocblas_gemm_ex(
         rb_h, rocblas_operation_transpose, rocblas_operation_none,
         m, n, k, alpha, a, dt_ab, lda, b, dt_ab, ldb, beta, c, dt_cd, ldc, c, dt_cd, ldc,

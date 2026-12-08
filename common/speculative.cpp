@@ -1746,9 +1746,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const char * s = std::getenv("GGML_RDNA3_ADAPTIVE_K_SLOPE");
                 return s ? std::strtof(s, nullptr) : 0.076f;
             }();
-            const bool use_adaptive_k = (adaptive_k_mode > 0) && (n_block_tokens - 1 > adaptive_k_min);
+            const int32_t eff_k_min = std::max(adaptive_k_min, std::max(1, params.n_min));
+            const bool use_adaptive_k = (adaptive_k_mode > 0) && (n_block_tokens - 1 > eff_k_min);
             if (use_adaptive_k) {
                 pos_conf.reserve(n_block_tokens - 1);
+            }
+
+            if (n_block_tokens - 1 < params.n_min) {
+                continue;
             }
 
             int32_t predecessor = 0;
@@ -1767,7 +1772,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (1.0f / sum < params.p_min && (!sample || result.empty() || result.size() >= (size_t) params.n_min)) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1810,10 +1815,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.push_back((llama_token) row[predecessor]);
             }
 
-            if (use_adaptive_k && (int32_t) result.size() > adaptive_k_min) {
+            if (use_adaptive_k && (int32_t) result.size() > eff_k_min) {
                 // WS-20C: Pick k* in [k_min, m] maximizing expected throughput E[L_k] / cost_rel(k)
                 const int32_t m = (int32_t) result.size();
-                const int32_t k_lo = std::min(adaptive_k_min, m);
+                const int32_t k_lo = std::min(eff_k_min, m);
                 float cum_p = 1.0f;
                 float exp_l = 1.0f;
                 int32_t best_k = k_lo;

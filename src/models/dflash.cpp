@@ -556,30 +556,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
-class llm_graph_input_dflash2_vocab_lut : public llm_graph_input_i {
-public:
-    std::shared_ptr<const std::vector<int32_t>> h_lut;
-    ggml_tensor * t_lut              = nullptr;
-    const void  * last_uploaded_data = nullptr;
-
-    llm_graph_input_dflash2_vocab_lut(std::shared_ptr<const std::vector<int32_t>> lut)
-        : h_lut(std::move(lut)) {}
-
-    void set_input(const llama_ubatch * /*ubatch*/) override {
-        if (t_lut && t_lut->data && t_lut->data != last_uploaded_data && h_lut && !h_lut->empty()) {
-            ggml_backend_tensor_set(t_lut, h_lut->data(), 0, h_lut->size() * sizeof(int32_t));
-            last_uploaded_data = t_lut->data;
-        }
-    }
-
-    bool can_reuse(const llm_graph_params & /*params*/) override {
-        return true;
-    }
-};
-
 static std::shared_ptr<const std::vector<int32_t>> load_dflash2_vocab_lut_validated(
         const char * path, int64_t expected_len, int64_t n_vocab_bound) {
     struct cache_t {
+        std::mutex  mtx;
         std::string path;
         int64_t     expected_len  = 0;
         int64_t     n_vocab_bound = 0;
@@ -587,6 +567,7 @@ static std::shared_ptr<const std::vector<int32_t>> load_dflash2_vocab_lut_valida
         bool        init = false;
     };
     static cache_t cache;
+    std::lock_guard<std::mutex> lock(cache.mtx);
     if (!cache.init || cache.path != path || cache.expected_len != expected_len ||
         cache.n_vocab_bound != n_vocab_bound) {
         cache.init          = true;
@@ -617,6 +598,7 @@ static std::shared_ptr<const std::vector<int32_t>> load_dflash2_vocab_lut_valida
             return nullptr;
         }
         std::fclose(f);
+        std::vector<uint8_t> seen((size_t) n_vocab_bound, 0);
         for (int64_t i = 0; i < expected_len; ++i) {
             const int32_t v = (*vec)[(size_t) i];
             if (v < 0 || v >= n_vocab_bound) {
@@ -624,12 +606,65 @@ static std::shared_ptr<const std::vector<int32_t>> load_dflash2_vocab_lut_valida
                         path, (long long) i, v, (long long) n_vocab_bound);
                 return nullptr;
             }
+            if (seen[(size_t) v]) {
+                LLAMA_LOG_WARN("[WS-20D] DFlash2 VocabTrim LUT '%s' duplicate token id %d at entry[%lld]; disabling VocabTrim LUT\n",
+                        path, v, (long long) i);
+                return nullptr;
+            }
+            seen[(size_t) v] = 1;
         }
         cache.data = std::move(vec);
         LLAMA_LOG_INFO("[WS-20D] Loaded frequency-remapped DFlash2 VocabTrim LUT: %s (%lld ids, bound=%lld, %.2f KiB)\n",
                 path, (long long) expected_len, (long long) n_vocab_bound, (double) fsz / 1024.0);
     }
     return cache.data;
+}
+
+ggml_tensor * llama_model_dflash::get_dflash2_vocab_lut(
+        ggml_backend_buffer_type_t buft,
+        const char * path,
+        int64_t expected_len,
+        int64_t n_vocab_bound) const {
+    if (!buft || !path || path[0] == '\0' || expected_len <= 0 || n_vocab_bound <= 0) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(dflash2_lut_mutex);
+    for (const auto & e : dflash2_luts) {
+        if (e.buft == buft && e.len == expected_len && e.bound == n_vocab_bound && e.path == path) {
+            return e.tensor;
+        }
+    }
+
+    auto h_lut = load_dflash2_vocab_lut_validated(path, expected_len, n_vocab_bound);
+    if (!h_lut) {
+        dflash2_luts.push_back(dflash2_lut_entry{ buft, path, expected_len, n_vocab_bound, nullptr, nullptr, nullptr });
+        return nullptr;
+    }
+
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return nullptr;
+    }
+
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, expected_len);
+    ggml_set_name(t, "dflash2_vocab_lut");
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf) {
+        LLAMA_LOG_WARN("[WS-20D] Failed to allocate device buffer for DFlash2 VocabTrim LUT; disabling VocabTrim LUT\n");
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(t, h_lut->data(), 0, ggml_nbytes(t));
+
+    dflash2_luts.push_back(dflash2_lut_entry{ buft, path, expected_len, n_vocab_bound, std::move(ctx), std::move(buf), t });
+    return t;
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
@@ -642,23 +677,19 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     dflash2_vocab_lut = nullptr;
     if (vocab_trim > 0 && vocab_trim < output->ne[1] && n_outputs == 0 && !model.d2t && model.dflash_selector_hidden) {
         if (lut_path && lut_path[0] != '\0') {
-            ggml_backend_dev_t dev = output->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer)) : nullptr;
+            ggml_backend_buffer_type_t buft = output->buffer ? ggml_backend_buffer_get_type(output->buffer) : nullptr;
+            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
             const bool is_rocm = dev && strncmp(ggml_backend_dev_name(dev), "ROCm", 4) == 0;
             if (is_rocm && output->type == GGML_TYPE_Q6_K && cur->ne[1] >= 1 && cur->ne[1] <= 6 &&
-                model.dflash_selector_next && model.dflash_selector_prev) {
+                model.dflash_selector_next && model.dflash_selector_prev && (!loras || loras->empty())) {
                 const int64_t n_vocab_bound = std::min({
                     output->ne[1],
                     model.dflash_selector_next->ne[1],
                     model.dflash_selector_prev->ne[1],
                     (int64_t) model.vocab.n_tokens()
                 });
-                if (auto h_lut = load_dflash2_vocab_lut_validated(lut_path, vocab_trim, n_vocab_bound)) {
-                    ggml_tensor * t_lut = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, vocab_trim);
-                    ggml_set_name(t_lut, "dflash2_vocab_lut");
-                    ggml_set_input(t_lut);
-                    auto inp_lut = std::make_unique<llm_graph_input_dflash2_vocab_lut>(h_lut);
-                    inp_lut->t_lut = t_lut;
-                    res->add_input(std::move(inp_lut));
+                const auto & dflash_model = static_cast<const llama_model_dflash &>(model);
+                if (ggml_tensor * t_lut = dflash_model.get_dflash2_vocab_lut(buft, lut_path, vocab_trim, n_vocab_bound)) {
                     dflash2_vocab_lut = t_lut;
 
                     output = ggml_view_2d(ctx0, output, output->ne[0], vocab_trim, output->nb[1], 0);
@@ -671,6 +702,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         }
     }
     cur = build_lora_mm(output, cur);
+    if (dflash2_vocab_lut != nullptr) {
+        GGML_ASSERT(cur->op == GGML_OP_MUL_MAT && cur->src[4] == nullptr);
+        cur->src[4] = dflash2_vocab_lut;
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

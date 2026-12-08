@@ -80,11 +80,13 @@ public:
     void reset() {
         for (uint32_t i = 0; i < pos.size(); ++i) {
             pos[i]   = -1;
+            ord[i]   =  0;
             ext[i].reset();
             shift[i] =  0;
             seq[i].reset();
         }
 
+        next_ord  = 0;
         has_shift = false;
 
         used.clear();
@@ -109,6 +111,7 @@ public:
 
     void resize(uint32_t n) {
         pos.resize(n);
+        ord.resize(n);
         ext.resize(n);
         shift.resize(n);
         seq.resize(n);
@@ -179,6 +182,7 @@ public:
             const auto idx = i + j;
 
             res.pos[j] = pos[idx];
+            res.ord[j] = ord[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
 
@@ -198,6 +202,7 @@ public:
             const auto idx = idxs[j];
 
             res.pos[j] = pos[idx];
+            res.ord[j] = ord[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
 
@@ -227,8 +232,12 @@ public:
             }
 
             pos[idx] = other.pos[j];
+            ord[idx] = other.ord[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+            if (other.ord[j] > next_ord) {
+                next_ord = other.ord[j];
+            }
 
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
@@ -258,8 +267,12 @@ public:
             }
 
             pos[idx] = other.pos[j];
+            ord[idx] = other.ord[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+            if (other.ord[j] > next_ord) {
+                next_ord = other.ord[j];
+            }
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
@@ -278,6 +291,7 @@ public:
         seq[i].reset();
 
         pos[i] = -1;
+        ord[i] =  0;
         ext[i].reset();
         shift[i] = 0;
 
@@ -297,6 +311,7 @@ public:
 
         if (seq[i].none()) {
             pos[i] = -1;
+            ord[i] =  0;
             ext[i].reset();
             shift[i] = 0;
 
@@ -348,6 +363,7 @@ public:
             seq[i].reset();
 
             pos[i] = -1;
+            ord[i] =  0;
             ext[i].reset();
             shift[i] = 0;
 
@@ -532,6 +548,13 @@ public:
         return ext[i];
     }
 
+    uint64_t ord_get(uint32_t i) const {
+        assert(i < ord.size());
+        assert(pos[i] != -1);
+
+        return ord[i];
+    }
+
     // note: call only if the cell is not empty
     llama_pos get_shift(uint32_t i) const {
         assert(i < pos.size());
@@ -556,6 +579,7 @@ public:
         assert(seq[i].none());
 
         pos[i] = p;
+        ord[i] = ++next_ord;
 
         used.insert(i);
     }
@@ -582,6 +606,7 @@ public:
         if (pos[i] < 0) {
             seq[i].reset();
             pos[i] = -1;
+            ord[i] =  0;
             shift[i] = 0;
 
             used.erase(i);
@@ -615,11 +640,13 @@ public:
 
 private:
     bool has_shift = false;
+    uint64_t next_ord = 0;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;
 
     std::vector<llama_pos> pos;
+    std::vector<uint64_t>  ord;
 
     // stores extra info per cell
     std::vector<llama_kv_cell_ext> ext;

@@ -399,7 +399,8 @@ uint32_t kpool_pad(uint32_t n_pool) {
         uint32_t pad = (v >= 256 && (v % 256) == 0) ? (uint32_t) v : 512u;
         return std::max<uint32_t>(64u, pad / 4u);
     }();
-    return std::max<uint32_t>(quantum, GGML_PAD(n_pool + 1, quantum));
+    const uint64_t padded = (((uint64_t) n_pool + 1 + quantum - 1) / quantum) * quantum;
+    return std::max<uint32_t>(quantum, (uint32_t) padded);
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.

@@ -2419,8 +2419,8 @@ void ggml_cuda_mul_mat_vec_q(
         ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
         ncols_dst >= 1 && ncols_dst <= 6 &&
         strcmp(src0->name, "dflash2_vocab_trim_w_lut") == 0) {
-        const ggml_tensor * lut_t = ctx.rdna3_dflash2_vocab_lut;
-        GGML_ASSERT(lut_t != nullptr && lut_t->type == GGML_TYPE_I32 &&
+        const ggml_tensor * lut_t = (dst->src[4] != nullptr) ? dst->src[4] : ctx.rdna3_dflash2_vocab_lut;
+        GGML_ASSERT(lut_t != nullptr && lut_t->data != nullptr && lut_t->type == GGML_TYPE_I32 &&
             lut_t->ne[0] == 1 && lut_t->ne[1] == ne01 && lut_t->ne[2] == 1 && lut_t->ne[3] == 1 &&
             ggml_is_contiguous(lut_t));
         const int32_t * vocab_lut = reinterpret_cast<const int32_t *>(lut_t->data);

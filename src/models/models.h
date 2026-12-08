@@ -7,6 +7,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -1653,6 +1654,24 @@ struct llama_model_dflash : public llama_model_base {
 
     variant_type  variant  = VARIANT_DFLASH;
     backbone_type backbone = BACKBONE_BASE;
+
+    struct dflash2_lut_entry {
+        ggml_backend_buffer_type_t buft   = nullptr;
+        std::string                path;
+        int64_t                    len    = 0;
+        int64_t                    bound  = 0;
+        ggml_context_ptr           ctx;
+        ggml_backend_buffer_ptr    buf;
+        ggml_tensor *              tensor = nullptr;
+    };
+    mutable std::mutex                     dflash2_lut_mutex;
+    mutable std::vector<dflash2_lut_entry> dflash2_luts;
+
+    ggml_tensor * get_dflash2_vocab_lut(
+            ggml_backend_buffer_type_t buft,
+            const char * path,
+            int64_t expected_len,
+            int64_t n_vocab_bound) const;
 
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);

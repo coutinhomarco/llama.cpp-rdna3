@@ -18,6 +18,10 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
+static inline uint32_t pad_up_u32(uint32_t x, uint32_t align) {
+    return (uint32_t) ((((uint64_t) x + align - 1) / align) * align);
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -1330,7 +1334,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(std::min(cells.size(), std::max(n_pad, pad_up_u32(cells.used_max_p1(), n_pad))), result);
     }
 
     return result;
@@ -1433,7 +1437,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return std::min(std::max(n_pad_cur, pad_up_u32(n_max, n_pad_cur)), get_size());
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -2170,61 +2174,115 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
-void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res, const slot_info * sinfo) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
     res.clear();
     res.resize(n_tokens*n, LLAMA_TOKEN_NULL);
 
-    if (n == 0) {
+    if (n == 0 || n_tokens == 0) {
         return;
     }
 
     // note: apply_ubatch() has already stored the current ubatch, so the cells cover the tokens
-    //       of this very ubatch as well, which is what we want
-    // the nearest cell at or before a position also resolves M-RoPE gaps, where multiple tokens
-    // share the same temporal pos
+    //       of this very ubatch as well, which is what we want.
+    // Walk predecessors in chronological (pos, ord) cell order within each sequence's seq_pos set,
+    // which preserves order across microbatch boundaries even when M-RoPE image tokens share pos.
 
-    // an embd (multimodal) ubatch can repeat one position for a whole image, so positions
-    // do not encode the token order; resolve its predecessors by ubatch order instead
-    // same for a mixed ubatch
-    const bool by_order = !ubatch.token || ubatch.is_mixed();
+    const bool has_sinfo = sinfo != nullptr && sinfo->size() > 0 && sinfo->n_stream()*sinfo->size() == n_tokens;
 
-    std::vector<uint32_t> ord; // index among the ubatch tokens of the same seq
-    std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idx;
-
-    if (by_order) {
-        ord.resize(n_tokens);
+    // fallback ordering when caller didn't pass sinfo: apply_ubatch() appends current ubatch tokens
+    // at each (seq_id, pos) with strictly highest ord in ubatch order
+    std::vector<uint32_t> occ_in_pos;
+    std::unordered_map<uint64_t, uint32_t> pos_counts;
+    if (!has_sinfo) {
+        occ_in_pos.resize(n_tokens);
         for (uint32_t i = 0; i < n_tokens; ++i) {
-            auto & v = seq_idx[ubatch.seq_id[i][0]];
-            ord[i] = v.size();
-            v.push_back(i);
+            const llama_seq_id seq_id = ubatch.seq_id[i][0];
+            const uint64_t key = ((uint64_t) (uint32_t) seq_id << 32) | (uint32_t) ubatch.pos[i];
+            occ_in_pos[i] = pos_counts[key]++;
         }
     }
+
+    // lazy cache of cells sorted by (ord, cell_idx) only for (seq_id, pos) groups with > 1 cell
+    std::unordered_map<uint64_t, std::vector<uint32_t>> pos_cells_cache;
+    auto get_sorted_pos_cells = [&](const llama_kv_cells & cells, llama_seq_id seq_id, llama_pos p,
+            std::set<std::pair<llama_pos, uint32_t>>::const_iterator it_lo) -> const std::vector<uint32_t> & {
+        const auto & sp = cells.seq_pos_get(seq_id);
+        const uint64_t key = ((uint64_t) (uint32_t) seq_id << 32) | (uint32_t) p;
+        auto it_c = pos_cells_cache.find(key);
+        if (it_c != pos_cells_cache.end()) {
+            return it_c->second;
+        }
+        std::vector<uint32_t> vec;
+        for (auto it = it_lo; it != sp.end() && it->first == p; ++it) {
+            vec.push_back(it->second);
+        }
+        std::sort(vec.begin(), vec.end(), [&](uint32_t a, uint32_t b) {
+            const uint64_t oa = cells.ord_get(a);
+            const uint64_t ob = cells.ord_get(b);
+            return oa != ob ? oa < ob : a < b;
+        });
+        return pos_cells_cache.emplace(key, std::move(vec)).first->second;
+    };
 
     for (uint32_t i = 0; i < n_tokens; ++i) {
         // TODO: a token that belongs to more than one sequence has an ambiguous history.
         //       the n-gram architectures have to reject such batches
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
+        const llama_pos p_i = ubatch.pos[i];
+        const auto & cells = v_cells[seq_to_stream[seq_id]];
+        const auto & sp = cells.seq_pos_get(seq_id);
 
-        for (uint32_t j = 0; j < n; ++j) {
-            const llama_pos d = (llama_pos) (n - j);
+        uint32_t rem = n;
+        auto it_lo = sp.lower_bound({ p_i, 0 });
+        auto it_group_lo = it_lo;
 
-            llama_pos p;
-            if (by_order) {
-                const auto & v = seq_idx[seq_id];
-                const int64_t k = (int64_t) ord[i] - d;
-                // k >= 0: an earlier token of this very ubatch; k < 0: before the chunk
-                p = k >= 0 ? ubatch.pos[v[k]] : ubatch.pos[v[0]] + (llama_pos) k;
+        if (it_lo != sp.end() && it_lo->first == p_i) {
+            auto it_next = std::next(it_lo);
+            if (it_next != sp.end() && it_next->first == p_i) {
+                const auto & pos_vec = get_sorted_pos_cells(cells, seq_id, p_i, it_lo);
+                size_t rank = 0;
+                if (has_sinfo) {
+                    const uint32_t s_stream = i / sinfo->size();
+                    const uint32_t ii       = i % sinfo->size();
+                    const uint32_t cell_i   = sinfo->idxs[s_stream][ii];
+                    const uint64_t ord_i    = cells.ord_get(cell_i);
+                    auto it_r = std::lower_bound(pos_vec.begin(), pos_vec.end(), cell_i, [&](uint32_t c, uint32_t target) {
+                        const uint64_t oc = cells.ord_get(c);
+                        return oc != ord_i ? oc < ord_i : c < target;
+                    });
+                    rank = (size_t) (it_r - pos_vec.begin());
+                } else {
+                    const uint64_t key = ((uint64_t) (uint32_t) seq_id << 32) | (uint32_t) p_i;
+                    const uint32_t total_cnt = pos_counts[key];
+                    if (pos_vec.size() >= total_cnt) {
+                        rank = pos_vec.size() - total_cnt + occ_in_pos[i];
+                    }
+                }
+                for (size_t r = rank; r > 0 && rem > 0; --r) {
+                    res[i*n + (rem - 1)] = cells.ext_get(pos_vec[r - 1]).tok;
+                    --rem;
+                }
+            }
+        }
+
+        while (rem > 0 && it_group_lo != sp.begin()) {
+            auto it_prev_last = std::prev(it_group_lo);
+            const llama_pos p_prev = it_prev_last->first;
+            if (it_prev_last == sp.begin() || std::prev(it_prev_last)->first != p_prev) {
+                res[i*n + (rem - 1)] = cells.ext_get(it_prev_last->second).tok;
+                --rem;
+                it_group_lo = it_prev_last;
             } else {
-                p = ubatch.pos[i] - d;
+                auto it_prev_lo = sp.lower_bound({ p_prev, 0 });
+                const auto & prev_vec = get_sorted_pos_cells(cells, seq_id, p_prev, it_prev_lo);
+                for (size_t idx = prev_vec.size(); idx > 0 && rem > 0; --idx) {
+                    res[i*n + (rem - 1)] = cells.ext_get(prev_vec[idx - 1]).tok;
+                    --rem;
+                }
+                it_group_lo = it_prev_lo;
             }
-
-            if (p < 0) {
-                continue;
-            }
-
-            res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
         }
     }
 }
@@ -3283,5 +3341,5 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
-    kv->get_prev_tokens(ubatch, n, res);
+    kv->get_prev_tokens(ubatch, n, res, i_cur < sinfos.size() ? &sinfos[i_cur] : nullptr);
 }
