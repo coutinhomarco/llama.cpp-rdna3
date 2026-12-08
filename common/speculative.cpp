@@ -2623,6 +2623,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_mod mod;
+    uint64_t reset_gen = 0;
 
     // enable trace logging if LLAMA_TRACE is set
     const bool verbose;
@@ -2630,6 +2631,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     struct seq_info {
         // the last position in the prompt that was added to the ngram container
         size_t i_last = 0;
+
+        // table reset generation when this slot's cursor was synced
+        uint64_t gen = 0;
 
         // length of the last drafted n-gram (number of tokens returned by draft)
         size_t n_draft_last = 0;
@@ -2679,6 +2683,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
 
         sinfo.i_last = prompt.size() - n;
+        sinfo.gen    = reset_gen;
 
         const double f = (double)mod.get_used() / (double)mod.size();
         SPC_TRC("ngram_mod occupancy = %zu/%zu (%.2f)\n", mod.get_used(), mod.size(), f);
@@ -2688,6 +2693,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             SPC_WRN("ngram_mod occupancy %.2f exceeds threshold (%.2f) - resetting\n", f, f_thold);
 
             mod.reset();
+            ++reset_gen;
+            for (size_t i = 0; i < prompt.size() - n; ++i) {
+                mod.add(prompt.data() + i);
+            }
+            sinfo.i_last = prompt.size() - n;
+            sinfo.gen    = reset_gen;
         }
     }
 
@@ -2707,13 +2718,15 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
 
         const size_t n = mod.get_n();
+        const bool need_reindex = (sinfo.gen != reset_gen);
 
-        if (sinfo.i_last > cur_len) {
+        if (need_reindex || sinfo.i_last > cur_len) {
             sinfo.i_last = 0;
+            sinfo.gen    = reset_gen;
         }
 
         // add new ngrams in chunks
-        if (sinfo.i_last + 32 < cur_len) {
+        if (need_reindex || sinfo.i_last + 32 < cur_len) {
             for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
                 mod.add(prompt.data() + i);
             }

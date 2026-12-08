@@ -135,7 +135,7 @@ struct ring_buffer {
 // writes result in res, does not mutate cur
 static void llama_token_data_array_partial_sort(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+        return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
     };
 
     constexpr int   nbuckets     = 128;
@@ -193,7 +193,7 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 // reduces the size of cur_p to npartial, keeping only the top npartial elements
 static void llama_token_data_array_partial_sort_inplace(llama_token_data_array * cur_p, int npartial) {
     static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+        return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
     };
 
     if (npartial <= 128) {

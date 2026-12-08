@@ -920,6 +920,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        // llama_memory_hybrid_idx guarantees pairwise disjoint live pool & tail cells
+        {
+            const int32_t disjoint = 1;
+            memcpy(sel->op_params, &disjoint, sizeof(disjoint));
+        }
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 

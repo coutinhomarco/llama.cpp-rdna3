@@ -482,6 +482,53 @@ static int ggml_cuda_try_gdn_cache_fusion(
         return 0;
     }
 
+    // the kernel skips writing the state tail into gdn's own output buffer, so abort if
+    // any other node or graph output reads bytes from [tail_off, ...)
+    if ((src->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return 0;
+    }
+    auto overlaps_gdn_tail = [&](const ggml_tensor * t) -> bool {
+        size_t off = 0;
+        const ggml_tensor * cur = t;
+        while (cur->view_src != nullptr) {
+            off += cur->view_offs;
+            cur = cur->view_src;
+        }
+        if (cur != gdn) {
+            return false;
+        }
+        if (t == gdn) {
+            return true;
+        }
+        size_t span = 0;
+        if (ggml_is_contiguous(t)) {
+            span = ggml_nbytes(t);
+        } else {
+            span = (size_t) (t->ne[0] - 1) * t->nb[0]
+                 + (size_t) (t->ne[1] - 1) * t->nb[1]
+                 + (size_t) (t->ne[2] - 1) * t->nb[2]
+                 + (size_t) (t->ne[3] - 1) * t->nb[3]
+                 + ggml_element_size(t);
+        }
+        return (off + span) > tail_off;
+    };
+    for (int k = node_idx + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * kn = cgraph->nodes[k];
+        if (kn == cpy) {
+            continue;
+        }
+        if ((kn->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 && overlaps_gdn_tail(kn)) {
+            return 0;
+        }
+        if (!ggml_cuda_is_view_or_noop(kn)) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (kn->src[s] && overlaps_gdn_tail(kn->src[s])) {
+                    return 0;
+                }
+            }
+        }
+    }
+
     fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
     fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
 
@@ -666,8 +713,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     args.n_groups        = 0;
     args.n_group_used    = 0;
 
-    const int      n_nodes = cgraph->n_nodes;
-    ggml_tensor ** nodes   = cgraph->nodes;
+    const int      n_nodes       = cgraph->n_nodes;
+    ggml_tensor ** nodes         = cgraph->nodes;
+    int64_t        n_expert_used = 0;
 
     if (nodes[node_idx]->op == GGML_OP_SOFT_MAX) {
         args.softmax = true;
@@ -688,6 +736,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     }
 
     if (nodes[node_idx]->op == GGML_OP_ARGSORT) {
+        if (ggml_get_op_params_i32(nodes[node_idx], 0) != GGML_SORT_ORDER_DESC) {
+            return false;
+        }
         args.delayed_softmax = true;
     }
 
@@ -719,17 +770,28 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             selection = nodes[node_idx - 1];
         }
 
-        // RESHAPE/ADD/group mask -> ARGSORT
-        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_ARGSORT || nodes[node_idx]->src[0] != selection) {
+        // RESHAPE/ADD/group mask -> ARGSORT (descending order)
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_ARGSORT || nodes[node_idx]->src[0] != selection ||
+                ggml_get_op_params_i32(nodes[node_idx], 0) != GGML_SORT_ORDER_DESC) {
             return false;
         }
 
         node_idx++;
 
-        // ARGSORT-> VIEW
+        // ARGSORT -> prefix VIEW (offset 0, contiguous row of top-k experts)
         if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_VIEW ||
                 nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
             return false;
+        }
+        {
+            const ggml_tensor * argsort_n = nodes[node_idx - 1];
+            const ggml_tensor * view_n    = nodes[node_idx];
+            if (view_n->view_offs != 0 || view_n->nb[0] != sizeof(int32_t) ||
+                    view_n->nb[1] != argsort_n->nb[1] || view_n->ne[1] != argsort_n->ne[1] ||
+                    view_n->ne[2] != 1 || view_n->ne[3] != 1) {
+                return false;
+            }
+            n_expert_used = view_n->ne[0];
         }
 
         // kept groups must hold all used experts
@@ -753,10 +815,20 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         }
         ggml_tensor * probs_reshaped = nodes[node_idx - 2];
 
-        // VIEW->ARGSORT
+        // VIEW -> ARGSORT (prefix VIEW: offset 0, contiguous row of top-k experts)
         if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_VIEW ||
             nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
             return false;
+        }
+        {
+            const ggml_tensor * argsort_n = nodes[node_idx - 1];
+            const ggml_tensor * view_n    = nodes[node_idx];
+            if (view_n->view_offs != 0 || view_n->nb[0] != sizeof(int32_t) ||
+                    view_n->nb[1] != argsort_n->nb[1] || view_n->ne[1] != argsort_n->ne[1] ||
+                    view_n->ne[2] != 1 || view_n->ne[3] != 1) {
+                return false;
+            }
+            n_expert_used = view_n->ne[0];
         }
         node_idx++;
 
@@ -796,7 +868,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             }
         }
 
-        // the sum is clamped from below, or a SCALE with scale 1 adds a bias (DeepSeek-V4.1, Inkling 2)
+        // the sum is clamped from below with a nonbinding ceiling, or a SCALE with scale 1 adds a bias (DeepSeek-V4.1, Inkling 2)
         const ggml_tensor * denom = node_idx < n_nodes ? nodes[node_idx] : nullptr;
         const bool is_clamp = denom && denom->op == GGML_OP_CLAMP;
         const bool is_bias  = denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
@@ -804,18 +876,30 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             args.norm = false;
             return true;
         }
+        if (is_clamp) {
+            const float clamp_min = ggml_get_op_params_f32(denom, 0);
+            const float clamp_max = ggml_get_op_params_f32(denom, 1);
+            const bool clamp_max_ok = (clamp_min <= clamp_max) && (
+                (args.softmax || args.delayed_softmax) ? (clamp_max >= 1.0f) :
+                args.sigmoid ? (clamp_max >= (float) n_expert_used) :
+                (std::isinf(clamp_max) && clamp_max > 0.0f));
+            if (!clamp_max_ok) {
+                args.norm = false;
+                return true;
+            }
+        }
         args.norm_bias = is_bias;
         node_idx++;
 
         // DIV <- CLAMP|SCALE, RESHAPE
-        if (nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
             nodes[node_idx]->src[0] != nodes[node_idx - 3]) {
             args.norm = false;
             return true;
         }
         node_idx++;
 
-        if (nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
             return true;
         }
@@ -823,7 +907,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE &&
+            nodes[node_idx]->src[0] == nodes[node_idx - 1] &&
+            ggml_get_op_params_f32(nodes[node_idx], 1) == 0.0f) {
         args.scale = true;
     }
 
@@ -5518,7 +5604,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         const char * s = std::getenv("GGML_RDNA3_SPARSE_FA_GQA8");
                         return !s || s[0] != '0';
                     }();
+                    const bool disjoint_ok = (!tkm_n->src[3] && !tkm_n->src[4]) || ggml_get_op_params_i32(tkm_n, 0) == 1;
                     if (en_sparse_topk && en_sparse_fa && use_const_m && const_m_val == 0.0f &&
+                        disjoint_ok &&
                         cuda_ctx->rdna3_qsa_sparse.base != nullptr &&
                         ggml_node_get_use_count(cgraph, j2) == 1 &&
                         (tkm_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
@@ -5537,6 +5625,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                                 while (chain_ok && m != tkm_n &&
                                        (m->op == GGML_OP_RESHAPE || m->op == GGML_OP_VIEW) && m->view_offs == 0) {
                                     if ((m->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                                        chain_ok = false;
+                                        break;
+                                    }
+                                    int uses = 0;
+                                    for (int u = j2 + 1; u < cgraph->n_nodes; ++u) {
+                                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                            if (cgraph->nodes[u]->src[s] == m) {
+                                                ++uses;
+                                            }
+                                        }
+                                    }
+                                    if (uses != 1) {
                                         chain_ok = false;
                                         break;
                                     }
