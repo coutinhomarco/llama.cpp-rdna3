@@ -495,6 +495,44 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_AVAILABLE)
+    static_assert(sram_stride % 2 == 0, "x_df float2 load requires even sram_stride");
+#pragma unroll 1
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
+        const int k0 = k00 + k01;
+
+        tile_A A0[ntx], A1[ntx];
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            load_ldmatrix(A0[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 0, sram_stride);
+            load_ldmatrix(A1[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 4, sram_stride);
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+            tile_B B0, B1;
+            load_ldmatrix(B0, y_qs + j0*MMQ_TILE_Y_K + k01 + 0, MMQ_TILE_Y_K);
+            load_ldmatrix(B1, y_qs + j0*MMQ_TILE_Y_K + k01 + 4, MMQ_TILE_Y_K);
+
+            const int j = j0 + tile_C::get_j(0);
+            const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C C0, C1;
+                mma(C0, A0[n], B0);
+                mma(C1, A1[n], B1);
+
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                    const float2 dA = *reinterpret_cast<const float2 *>(&x_df[i*sram_stride + k0/4]);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += (C0.x[l]*dA.x + C1.x[l]*dA.y) * dB;
+                }
+            }
+        }
+    }
+#else
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
@@ -525,6 +563,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
             }
         }
     }
+#endif
 #elif defined(TURING_MMA_AVAILABLE)
 
     typedef tile<16, 4, int> tile_A;

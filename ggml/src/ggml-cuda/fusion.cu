@@ -2675,8 +2675,9 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_norm_sigmoid_q8_128(
     }
 }
 
-// Phase 4B-1: Fused Post-GDN RMSNorm(128) * ssm_norm * sigmoid(z) + MMQ-FEW-WMMA DS4 Q8_1 emission
+// Phase 4B-1: Fused Post-GDN RMSNorm(128) * ssm_norm * sigmoid(z) + MMQ-FEW-WMMA DS4/D4 Q8_1 emission
 // Eliminates quantize_mmq_few_q8_1 before ssm_out (30 launches/step across 30 GDN layers).
+template <bool is_d4 = false>
 static __global__ __launch_bounds__(32) void rdna3_gdn_norm_sigmoid_mmq_q8_128(
         const float * __restrict__ attn_out,   // [128, n_heads, nt] contiguous
         const float * __restrict__ ssm_norm,   // [128]
@@ -2723,12 +2724,18 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_norm_sigmoid_mmq_q8_128(
     q.z = roundf(y.z * d_inv);
     q.w = roundf(y.w * d_inv);
     const float d   = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
-    const float sum = d * warp_reduce_sum<8, true>(float(q.x + q.y + q.z + q.w));
-
     ((int *) yg)[(s * MMQ_FEW_WMMA_NCOLS + tok) * 8 + k4] = *(const int *) &q;
-    if (k4 == 0) {
-        int * ds = (int *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + (tok & 1)) * 8 + (tok >> 1);
-        *(half2 *) ds = make_half2(d, sum);
+    if constexpr (is_d4) {
+        if (k4 == 0) {
+            float * ds = (float *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + (tok & 1)) * 8 + (tok >> 1);
+            *ds = d;
+        }
+    } else {
+        const float sum = d * warp_reduce_sum<8, true>(float(q.x + q.y + q.z + q.w));
+        if (k4 == 0) {
+            int * ds = (int *) (yg + 8 * MMQ_FEW_WMMA_NCOLS * 2) + (s * 2 + (tok & 1)) * 8 + (tok >> 1);
+            *(half2 *) ds = make_half2(d, sum);
+        }
     }
     if (tok == 0) {
         for (int32_t g = nt; g < MMQ_FEW_WMMA_NCOLS; ++g) {
@@ -3362,8 +3369,35 @@ static int ggml_cuda_try_fuse_gdn_norm_sigmoid_q8(ggml_backend_cuda_context * cu
         const char * s = std::getenv("GGML_RDNA3_GDN_MMQ_NORM");
         return s && s[0] != '0';
     }();
+    auto rdna3_mmq_few_panel_mode = [](const ggml_type wt, const int64_t cols) -> int {
+        if (cols < 2 || cols > MMQ_FEW_WMMA_NCOLS) {
+            return 0;
+        }
+        static const int wide_b6 = []() {
+            const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+            return s ? std::atoi(s) : 1;
+        }();
+        static const bool q8_few = []() {
+            const char * s = std::getenv("GGML_RDNA3_MMQ_FEW_Q8_0");
+            return s && s[0] != '0';
+        }();
+        switch (wt) {
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+                return 1;
+            case GGML_TYPE_IQ4_NL:
+                return cols >= 5 ? 2 : 0;
+            case GGML_TYPE_Q6_K:
+                return cols >= (wide_b6 > 0 ? 7 : 5) ? 2 : 0;
+            case GGML_TYPE_Q8_0:
+                return cols >= (q8_few ? 2 : 7) ? 2 : 0;
+            default:
+                return 0;
+        }
+    };
     block_q8_1 * q8_ptr = nullptr;
     int4 * mmq_q8_ptr = nullptr;
+    bool mmq_is_d4 = false;
     const int64_t flat_dim = n_heads * 128;
     if (cuda_ctx->rdna3_cache.enabled) {
         cuda_ctx->rdna3_cache.invalidate_range(mul1_n->data, ggml_nbytes(mul1_n));
@@ -3373,16 +3407,19 @@ static int ggml_cuda_try_fuse_gdn_norm_sigmoid_q8(ggml_backend_cuda_context * cu
             const ggml_tensor * resh = cgraph->nodes[i + 6];
             const ggml_tensor * mm   = cgraph->nodes[i + 7];
             if (resh->op == GGML_OP_RESHAPE && resh->src[0] == mul1_n &&
-                mm->op == GGML_OP_MUL_MAT && mm->src[1] == resh && mm->src[0] &&
-                (mm->src[0]->type == GGML_TYPE_Q4_K || mm->src[0]->type == GGML_TYPE_Q5_K)) {
-                want_mmq = true;
+                mm->op == GGML_OP_MUL_MAT && mm->src[1] == resh && mm->src[0]) {
+                const int m = rdna3_mmq_few_panel_mode(mm->src[0]->type, nt);
+                if (m != 0) {
+                    want_mmq = true;
+                    mmq_is_d4 = (m == 2);
+                }
             }
         }
         if (want_mmq) {
             const size_t mmq_bytes = size_t(flat_dim / QK_K) * MMQ_FEW_WMMA_Q8_1_INT4 * sizeof(int4);
             if (char * slot = cuda_ctx->rdna3_cache.allocate(
                     mul1_n->data, ggml_nbytes(mul1_n), flat_dim, nt,
-                    size_t(flat_dim) * sizeof(float), uint8_t(2), mmq_bytes)) {
+                    size_t(flat_dim) * sizeof(float), uint8_t(mmq_is_d4 ? 4 : 2), mmq_bytes)) {
                 mmq_q8_ptr = reinterpret_cast<int4 *>(slot);
             }
         } else if (nt <= 8 && (flat_dim % MATRIX_ROW_PADDING) == 0) {
@@ -3396,16 +3433,29 @@ static int ggml_cuda_try_fuse_gdn_norm_sigmoid_q8(ggml_backend_cuda_context * cu
     }
 
     if (mmq_q8_ptr != nullptr) {
-        rdna3_gdn_norm_sigmoid_mmq_q8_128<<<dim3((uint32_t) n_heads, (uint32_t) nt), 32, 0, cuda_ctx->stream()>>>(
-            static_cast<const float *>(attn_out->data),
-            static_cast<const float *>(ssm_norm->data),
-            static_cast<const float *>(z_v1->data),
-            static_cast<float *>(mul1_n->data),
-            mmq_q8_ptr,
-            (int32_t) n_heads,
-            (int32_t) nt,
-            z_v1->nb[2] / sizeof(float),
-            eps);
+        if (mmq_is_d4) {
+            rdna3_gdn_norm_sigmoid_mmq_q8_128<true><<<dim3((uint32_t) n_heads, (uint32_t) nt), 32, 0, cuda_ctx->stream()>>>(
+                static_cast<const float *>(attn_out->data),
+                static_cast<const float *>(ssm_norm->data),
+                static_cast<const float *>(z_v1->data),
+                static_cast<float *>(mul1_n->data),
+                mmq_q8_ptr,
+                (int32_t) n_heads,
+                (int32_t) nt,
+                z_v1->nb[2] / sizeof(float),
+                eps);
+        } else {
+            rdna3_gdn_norm_sigmoid_mmq_q8_128<false><<<dim3((uint32_t) n_heads, (uint32_t) nt), 32, 0, cuda_ctx->stream()>>>(
+                static_cast<const float *>(attn_out->data),
+                static_cast<const float *>(ssm_norm->data),
+                static_cast<const float *>(z_v1->data),
+                static_cast<float *>(mul1_n->data),
+                mmq_q8_ptr,
+                (int32_t) n_heads,
+                (int32_t) nt,
+                z_v1->nb[2] / sizeof(float),
+                eps);
+        }
         rdna3_fusion_hit("4B1_gdn_norm_sigmoid_mmq_q8");
     } else {
         rdna3_gdn_norm_sigmoid_q8_128<<<dim3((uint32_t) n_heads, (uint32_t) nt), 32, 0, cuda_ctx->stream()>>>(
@@ -5198,8 +5248,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     }
                 }
             }
-            // 4D-2: MUL_MAT(Q6_K [256,8192]) + RESHAPE(gate) [+ optional RESHAPE(xn)] + DSV4_HC_PRE_GATED
-            if (mm_n->src[0]->type == GGML_TYPE_Q6_K &&
+            // 4D-2: MUL_MAT(Q6_K or Q8_0 [256,8192]) + RESHAPE(gate) [+ optional RESHAPE(xn)] + DSV4_HC_PRE_GATED
+            if ((mm_n->src[0]->type == GGML_TYPE_Q6_K || mm_n->src[0]->type == GGML_TYPE_Q8_0) &&
                 mm_n->src[0]->ne[0] == 256 && mm_n->ne[0] == 8192 &&
                 mm_n->ne[1] >= 1 && mm_n->ne[1] <= 8 && mm_n->ne[2] == 1 && mm_n->ne[3] == 1) {
                 int hc_idx = -1;
@@ -5234,9 +5284,46 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                             !ggml_cuda_tensors_overlap(hc_pre, mm_n->src[0]) &&
                             !ggml_cuda_tensors_overlap(hc_pre, mm_n->src[1]) &&
                             !ggml_cuda_tensors_overlap(hc_pre, xn_3d)) {
-                            if (ggml_cuda_op_rdna3_hc_up_pre_q6_K(*cuda_ctx, mm_n->src[0], mm_n->src[1], xn_3d, hc_pre, hc_scale)) {
-                                rdna3_fusion_hit("4D2_hc_up_pre_q6_K");
-                                return hc_idx - i;
+                            int mmq_mode = 0;
+                            if (mm_n->ne[1] >= 2 && mm_n->ne[1] <= MMQ_FEW_WMMA_NCOLS) {
+                                static const int wide_b6 = []() {
+                                    const char * s = std::getenv("GGML_RDNA3_WIDE_VERIFY_B6");
+                                    return s ? std::atoi(s) : 1;
+                                }();
+                                static const bool q8_few = []() {
+                                    const char * s = std::getenv("GGML_RDNA3_MMQ_FEW_Q8_0");
+                                    return s && s[0] != '0';
+                                }();
+                                for (int j = hc_idx + 1; j < cgraph->n_nodes && j <= hc_idx + 4; ++j) {
+                                    const ggml_tensor * nd = cgraph->nodes[j];
+                                    if (nd == hc_pre) {
+                                        break;
+                                    }
+                                    if (nd->op == GGML_OP_MUL_MAT && nd->src[1] == hc_pre && nd->src[0]) {
+                                        const ggml_type wt = nd->src[0]->type;
+                                        const int64_t cols = mm_n->ne[1];
+                                        if (wt == GGML_TYPE_Q4_K || wt == GGML_TYPE_Q5_K) {
+                                            mmq_mode = 1;
+                                            break;
+                                        } else if ((wt == GGML_TYPE_IQ4_NL && cols >= 5) ||
+                                                   (wt == GGML_TYPE_Q6_K && cols >= (wide_b6 > 0 ? 7 : 5)) ||
+                                                   (wt == GGML_TYPE_Q8_0 && cols >= (q8_few ? 2 : 7))) {
+                                            mmq_mode = 2;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (mm_n->src[0]->type == GGML_TYPE_Q6_K) {
+                                if (ggml_cuda_op_rdna3_hc_up_pre_q6_K(*cuda_ctx, mm_n->src[0], mm_n->src[1], xn_3d, hc_pre, hc_scale, mmq_mode)) {
+                                    rdna3_fusion_hit("4D2_hc_up_pre_q6_K");
+                                    return hc_idx - i;
+                                }
+                            } else {
+                                if (ggml_cuda_op_rdna3_hc_up_pre_q8_0(*cuda_ctx, mm_n->src[0], mm_n->src[1], xn_3d, hc_pre, hc_scale, mmq_mode)) {
+                                    rdna3_fusion_hit("4D2_hc_up_pre_q8_0");
+                                    return hc_idx - i;
+                                }
                             }
                         }
                     }
@@ -6609,9 +6696,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     }
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], cgraph->nodes[i + 3]);
                 }
-                // 4D-2: MUL_MAT(Q6_K [256,8192]) + RESHAPE [+ RESHAPE] + DSV4_HC_PRE
+                // 4D-2: MUL_MAT(Q6_K or Q8_0 [256,8192]) + RESHAPE [+ RESHAPE] + DSV4_HC_PRE
                 if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
-                    cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q6_K &&
+                    (cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q6_K || cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0) &&
                     cgraph->nodes[i]->src[0]->ne[0] == 256 && cgraph->nodes[i]->ne[0] == 8192 &&
                     cgraph->nodes[i]->ne[1] >= 1 && cgraph->nodes[i]->ne[1] <= 8) {
                     int hc_idx = -1;

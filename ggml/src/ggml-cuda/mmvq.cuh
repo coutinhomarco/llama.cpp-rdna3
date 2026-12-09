@@ -26,5 +26,12 @@ bool ggml_cuda_op_rdna3_hc_down_scale_silu_q8_0(
 bool ggml_cuda_op_rdna3_hc_up_pre_q6_K(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * w, const ggml_tensor * lo_silu,
-    const ggml_tensor * hc_norm, ggml_tensor * dst, float scale);
+    const ggml_tensor * hc_norm, ggml_tensor * dst, float scale,
+    int mmq_mode = 0);
+
+bool ggml_cuda_op_rdna3_hc_up_pre_q8_0(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * w, const ggml_tensor * lo_silu,
+    const ggml_tensor * hc_norm, ggml_tensor * dst, float scale,
+    int mmq_mode = 0);
 #endif
