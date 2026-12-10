@@ -1,5 +1,6 @@
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
+#include "gated-delta-net-chunked-bf16-gfx11.cuh"
 #include "ggml-cuda/common.cuh"
 
 #include <cstdint>
@@ -765,6 +766,25 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const ggml_cuda_gdn_fused_gates fg = cache ? cache->fg : (direct_fg ? *direct_fg : ggml_cuda_gdn_fused_gates{});
     const ggml_cuda_gdn_fused_gates fg_empty = {};
+
+#ifdef GGML_USE_HIP
+    {
+        static const bool rdna3_gdn_chunked_bf16 = []() {
+            const char * s = std::getenv("GGML_RDNA3_GDN_CHUNKED_BF16");
+            return !s || std::atoi(s) != 0;
+        }();
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        const int64_t hg_ratio = (H % neqk1 == 0) ? (H / neqk1) : -1;
+        if (rdna3_gdn_chunked_bf16 && GGML_CUDA_CC_IS_RDNA3_0(cc) &&
+                !kda && !keep_rs && !src_pend && !pro && fg.ba == nullptr &&
+                K == 1 && S_v == 128 && n_tokens >= 64 &&
+                (hg_ratio == 1 || hg_ratio == 2 || hg_ratio == 3 || hg_ratio == 4 || hg_ratio == 6 || hg_ratio == 8)) {
+            if (ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(ctx, dst, state_d)) {
+                return;
+            }
+        }
+    }
+#endif
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP, FG) \
     launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \

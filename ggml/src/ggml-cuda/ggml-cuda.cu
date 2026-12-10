@@ -44,6 +44,9 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
+#ifdef GGML_USE_HIP
+#include "ggml-cuda/mmb.cuh"
+#endif
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
@@ -1045,6 +1048,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #endif
     }
 #ifdef GGML_USE_HIP
+    ggml_cuda_mmb_destroy_ctx(this);
     rdna3_cache.destroy();
     rdna3_qsa_sparse.destroy();
     destroy_rdna3_router_counters();
@@ -2491,6 +2495,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
+#ifdef GGML_USE_HIP
+    if (!scale_fold && ggml_cuda_mmb_supported_mm(src0, src1, dst)) {
+        ggml_cuda_mul_mat_mmb(ctx, src0, src1, dst);
+        return false;
+    }
+#endif
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
@@ -4049,6 +4059,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
             }
+            const auto rdna3_mmb_invalidate_node = [&](const ggml_tensor * t) {
+                if (!t || ggml_cuda_is_view_or_noop(t)) {
+                    return;
+                }
+                size_t span = ggml_nbytes(t);
+                if (t->ne[3] > 0) {
+                    span = std::max(span, size_t(t->nb[3]) * size_t(t->ne[3]));
+                }
+                ggml_cuda_mmb_invalidate_range(t->data, span);
+            };
             const auto rdna3_invalidate_node = [&](const ggml_tensor * t) {
                 if (!cuda_ctx->rdna3_cache.enabled || !t || ggml_cuda_is_view_or_noop(t)) {
                     return;
@@ -4143,6 +4163,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         (node->op == GGML_OP_SCALE && cgraph->nodes[i + nodes_to_skip]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + nodes_to_skip]) == GGML_UNARY_OP_SILU) ||
                         (cgraph->nodes[i + nodes_to_skip]->op == GGML_OP_DSV4_HC_PRE) ||
                         (nodes_to_skip >= 4 && cgraph->nodes[i + nodes_to_skip - 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + nodes_to_skip]->op == GGML_OP_MUL);
+                    for (int k = 0; k <= nodes_to_skip; ++k) {
+                        rdna3_mmb_invalidate_node(cgraph->nodes[i + k]);
+                    }
                     if (!skip_rdna3_inv) {
                         for (int k = 0; k <= nodes_to_skip; ++k) {
                             rdna3_invalidate_node(cgraph->nodes[i + k]);
@@ -4175,6 +4198,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
 #ifdef GGML_USE_HIP
+                rdna3_mmb_invalidate_node(node);
                 if (node->op != GGML_OP_DSV4_HC_PRE &&
                         !(node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) &&
                         !(node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU)) {
@@ -4258,6 +4282,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+#ifdef GGML_USE_HIP
+    ggml_cuda_mmb_set_active_ctx(cuda_ctx);
+    ggml_cuda_mmb_begin_graph();
+    struct per_graph_mmb_yield {
+        const ggml_backend_cuda_context * c;
+        ~per_graph_mmb_yield() { ggml_cuda_mmb_end_graph(c); }
+    } mmb_yield{cuda_ctx};
+#endif
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
