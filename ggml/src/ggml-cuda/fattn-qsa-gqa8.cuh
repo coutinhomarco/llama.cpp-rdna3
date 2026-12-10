@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "rdna3-kacq.cuh"
 #include "fattn-common.cuh"
 
 #ifdef GGML_USE_HIP
@@ -36,6 +37,7 @@ static __global__ __launch_bounds__(256, 8) void rdna3_flash_attn_qsa_gqa8_q5_0_
         const int64_t s21, // V stride dim1 (bytes)
         const int64_t s22) // V stride dim2 (bytes)
 {
+    GGML_RDNA3_KACQ();
     constexpr int MAX_ACTIVE = ggml_backend_cuda_context::rdna3_qsa_sparse_buf::MAX_ACTIVE;
 
     const int lx   = threadIdx.x; // 0..31
@@ -233,6 +235,7 @@ static __global__ __launch_bounds__(256, 4) void rdna3_qsa_combine_256(
         const float2 * __restrict__ vkq_meta,
         float        * __restrict__ dst,
         const int32_t split_k) {
+    GGML_RDNA3_KACQ();
     const int col  = blockIdx.x; // b
     const int head = blockIdx.y; // hq
     const int H_q  = gridDim.y;

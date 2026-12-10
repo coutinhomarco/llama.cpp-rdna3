@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "rdna3-kacq.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -849,6 +850,7 @@ static __global__ __launch_bounds__(512) void rdna3_hc_rms_norm_mul_q8_2048(
         block_q8_1 * __restrict__ q8_out,
         const int mul_nrows,
         const float eps) {
+    GGML_RDNA3_KACQ();
     const int tid       = threadIdx.x;
     const int lane      = tid & 31;
     const int wave      = tid >> 5;
@@ -919,6 +921,7 @@ static __global__ __launch_bounds__(512) void rdna3_rms_norm_mul_q8_2048_exact(
         float4 * __restrict__ dst,
         block_q8_1 * __restrict__ q8_out,
         const float eps) {
+    GGML_RDNA3_KACQ();
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;

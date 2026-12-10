@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "rdna3-kacq.cuh"
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
@@ -497,6 +498,7 @@ static __global__ __launch_bounds__(128, 1) void rdna3_mul_mat_vec_bf16_f32(
         const int64_t stride_row,
         const int64_t stride_col_y,
         const int64_t stride_col_dst) {
+    GGML_RDNA3_KACQ();
     const int lane = threadIdx.x;
     const int row  = (int) blockIdx.x * 4 + threadIdx.y;
     if (row >= nrows) {

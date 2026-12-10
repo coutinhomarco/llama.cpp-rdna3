@@ -1,4 +1,5 @@
 #include "mmq-few.cuh"
+#include "rdna3-kacq.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
@@ -1250,6 +1251,7 @@ static __global__ void mul_mat_q_few_wmma(
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
+    GGML_RDNA3_KACQ();
 #if defined(AMD_WMMA_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = WARP_SIZE;

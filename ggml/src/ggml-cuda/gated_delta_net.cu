@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "rdna3-kacq.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "gated-delta-net-chunked-bf16-gfx11.cuh"
 #include "ggml-cuda/common.cuh"
@@ -344,6 +345,7 @@ gated_delta_net_rdna3_8l_replay(
         float         scale,
         const gdn_replay_args           rep,
         const ggml_cuda_gdn_fused_gates fg) {
+    GGML_RDNA3_KACQ();
     constexpr int S_v = 128;
     constexpr int cols_per_warp = 4;
     constexpr int lanes_per_col = 8;

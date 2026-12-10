@@ -1,4 +1,5 @@
 #include "ggml-cuda/common.cuh"
+#include "rdna3-kacq.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
 
@@ -558,6 +559,7 @@ static __global__ void rdna3_moe_router_topk_256(
         const float                clamp_val,
         const float                scale_val,
         const topk_moe_config      config) {
+    GGML_RDNA3_KACQ();
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;

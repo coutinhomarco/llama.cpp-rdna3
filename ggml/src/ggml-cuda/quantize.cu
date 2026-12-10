@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "rdna3-kacq.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -107,6 +108,7 @@ static __global__ void quantize_q8_1(
         const src_t * x_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+    GGML_RDNA3_KACQ();
     ggml_cuda_pdl_lc();
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
     void        * GGML_CUDA_RESTRICT vy = vy_ptr;
@@ -765,6 +767,7 @@ template <typename src_t, mmq_q8_1_ds_layout ds_layout, bool wmma, bool nvfp4_or
 static __global__ void quantize_mmq_few_q8_1(
         const src_t * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int ne1, const int ne2) {
+    GGML_RDNA3_KACQ();
     ggml_cuda_pdl_lc();
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
     int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;

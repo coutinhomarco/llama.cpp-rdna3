@@ -1,4 +1,5 @@
 #include "convert.cuh"
+#include "rdna3-kacq.cuh"
 #include "dequantize.cuh"
 
 #include <cstdint>
@@ -10,6 +11,7 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
         const int64_t ne00, const int64_t ne01,
         const int64_t ne0203, const uint3 ne02,
         const int64_t s01, const int64_t s02, const int64_t s03) {
+    GGML_RDNA3_KACQ();
     const int64_t i00 = 2 * (int64_t(blockDim.x)*blockIdx.x + threadIdx.x);
 
     if (i00 >= ne00) {
@@ -92,6 +94,7 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 
 template<typename dst_t>
 static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+    GGML_RDNA3_KACQ();
 
     const int64_t i = blockIdx.x;
 

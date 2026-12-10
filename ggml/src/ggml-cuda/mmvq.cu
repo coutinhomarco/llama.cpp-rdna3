@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "rdna3-kacq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -833,6 +834,7 @@ static __global__ void mul_mat_vec_q(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t ids_stride) {
+    GGML_RDNA3_KACQ();
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
     const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
@@ -1379,6 +1381,7 @@ static __global__ void rdna3_mul_mat_vec_q_moe_glu_q8(
         const ggml_glu_op active_glu,
         const float glu_limit,
         const float dst_scale) {
+    GGML_RDNA3_KACQ();
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
@@ -1543,6 +1546,7 @@ static __global__ void rdna3_mul_mat_vec_q_shexp_glu_q8(
         const ggml_glu_op active_glu,
         const float glu_limit,
         const float dst_scale) {
+    GGML_RDNA3_KACQ();
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
@@ -1809,6 +1813,7 @@ static __global__ void rdna3_mul_mat_vec_q_moe_hw16(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride) {
+    GGML_RDNA3_KACQ();
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -2759,6 +2764,7 @@ static __global__ __launch_bounds__(128, 4) void rdna3_hc_down_scale_silu_q8_0(
         const int stride_col_y,
         const int64_t sd1,
         const float scale) {
+    GGML_RDNA3_KACQ();
     const int row  = blockIdx.x;
     const int lane = threadIdx.x; // 0..31
     const int warp = threadIdx.y; // 0..3
@@ -2887,6 +2893,7 @@ static __global__ __launch_bounds__(1024, 1) void rdna3_hc_up_pre_kernel(
         int4        * __restrict__ mmq_q8_out,
         int4        * __restrict__ mmq_d4_out,
         block_q8_1  * __restrict__ q8_exact_out) {
+    GGML_RDNA3_KACQ();
     const int tid     = threadIdx.x; // 0..1023
     const int warp    = tid >> 5;    // 0..31
     const int lane    = tid & 31;    // 0..31

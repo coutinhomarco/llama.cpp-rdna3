@@ -1,4 +1,5 @@
 #include "fusion.cuh"
+#include "rdna3-kacq.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "cpy-utils.cuh"
@@ -3077,6 +3078,7 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_conv_prep_silu_l2norm_128
         const int64_t spv_s4,
         const int64_t spgb_n4,
         const int64_t spgb_s4) {
+    GGML_RDNA3_KACQ();
     const int32_t head = blockIdx.x;
     const int32_t lane = threadIdx.x; // 0..31
 
@@ -3300,6 +3302,7 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_norm_sigmoid_q8_128(
         const int32_t n_heads,
         const int64_t sz2,
         const float   eps) {
+    GGML_RDNA3_KACQ();
     const int32_t head = blockIdx.x;
     const int32_t tok  = blockIdx.y;
     const int32_t lane = threadIdx.x; // 0..31
@@ -3363,6 +3366,7 @@ static __global__ __launch_bounds__(32) void rdna3_gdn_norm_sigmoid_mmq_q8_128(
         const int32_t nt,
         const int64_t sz2,
         const float   eps) {
+    GGML_RDNA3_KACQ();
     const int32_t head = blockIdx.x;
     const int32_t tok  = blockIdx.y;
     const int32_t lane = threadIdx.x; // 0..31
@@ -4156,6 +4160,7 @@ static __global__ __launch_bounds__(32) void rdna3_attn_fwht64_sigmoid_mul_q8(
         const int32_t n_blk64_per_tok,       // 64 (= 4096 / 64)
         const int64_t sg1,                   // gate nb[1] / sizeof(float) (e.g. 512)
         const int64_t sg2) {                 // gate nb[2] / sizeof(float) (e.g. 8192)
+    GGML_RDNA3_KACQ();
     const int32_t blk64 = blockIdx.x;
     const int32_t tok   = blockIdx.y;
     const int32_t lane  = threadIdx.x; // 0..31
@@ -4424,6 +4429,7 @@ static __global__ __launch_bounds__(32) void rdna3_fwht64_set_rows_q4_0(
         const int32_t n_blk64_per_tok,
         const int64_t idx_s0,
         const int64_t kv_s1_blk) {
+    GGML_RDNA3_KACQ();
     const int32_t blk64 = blockIdx.x;
     const int32_t tok   = blockIdx.y;
     const int32_t lane  = threadIdx.x; // 0..31
@@ -4775,6 +4781,7 @@ static __global__ __launch_bounds__(256, 4) void rdna3_shgate_dsv4_hc_post_f32(
         const float4 * __restrict__ moe_experts = nullptr,
         const float  * __restrict__ moe_weights = nullptr,
         const int                   n_expert_used = 0) {
+    GGML_RDNA3_KACQ();
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
     const float4 * w4 = reinterpret_cast<const float4 *>(w);
@@ -4880,6 +4887,7 @@ static __global__ __launch_bounds__(512) void rdna3_hc_post_rms_norm_mul_q8_2048
         const float   gate_scale_in,
         const float   gate_scale_out,
         const float   eps) {
+    GGML_RDNA3_KACQ();
     const int tid       = threadIdx.x; // 0..511
     const int lane      = tid & 31;
     const int wave      = tid >> 5;
@@ -4976,6 +4984,7 @@ static __global__ __launch_bounds__(512) void rdna3_shgate_hc_post_rms_norm_mul_
         const float4 * __restrict__ moe_experts = nullptr,
         const float  * __restrict__ moe_weights = nullptr,
         const int                   n_expert_used = 0) {
+    GGML_RDNA3_KACQ();
     const int tid       = threadIdx.x; // 0..511
     const int lane      = tid & 31;
     const int wave      = tid >> 5;

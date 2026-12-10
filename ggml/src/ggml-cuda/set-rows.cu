@@ -1,4 +1,5 @@
 #include "set-rows.cuh"
+#include "rdna3-kacq.cuh"
 #include "cpy-utils.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
@@ -143,6 +144,7 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
                                   const uint3   ne02,
                                   const uint3   ne11_fd,
                                   const uint3   ne12_fd) {
+    GGML_RDNA3_KACQ();
     const src_t * GGML_CUDA_RESTRICT src0 = src0_ptr;
     const idx_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
     dst_t       * GGML_CUDA_RESTRICT dst  = dst_ptr;
@@ -435,6 +437,7 @@ static __global__ void rdna3_qsa_pack_zero_set_rows_quant(
         const int64_t s_kraw,
         const int64_t s_idx0,
         const int64_t s_dst1_bytes) {
+    GGML_RDNA3_KACQ();
     const int64_t nblk_half = idx_dim / qk;
     const int64_t nblk_row  = nblk_half * 2;
     const int64_t tid       = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;

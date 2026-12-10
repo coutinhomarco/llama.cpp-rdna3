@@ -34,6 +34,10 @@ struct ggml_cuda_graph_instance {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
+#ifdef GGML_USE_HIP
+    size_t num_kernel_nodes = 0;
+    bool   all_kernels      = false;
+#endif
 
     operator cudaGraphExec_t() const { return handle; }
 };

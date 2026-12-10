@@ -1,4 +1,5 @@
 #include "top-k-mask.cuh"
+#include "rdna3-kacq.cuh"
 #include "convert.cuh"
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
@@ -172,6 +173,7 @@ static __global__ __launch_bounds__(512) void rdna3_indexer_topk_mask_kernel(
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
         const bool vec,
         const T const_mask_val = ggml_cuda_cast<T>(0.0f)) {
+    GGML_RDNA3_KACQ();
     const int64_t ir = blockIdx.x;
     const int64_t i1 = ir % ne1;
     const int64_t i2 = (ir / ne1) % ne2;

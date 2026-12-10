@@ -1,4 +1,5 @@
 #include "convert.cuh"
+#include "rdna3-kacq.cuh"
 #include "cpy-utils.cuh"
 #include "dequantize.cuh"
 #include "ggml-cuda/common.cuh"
@@ -786,6 +787,7 @@ static __global__ void rms_norm_mul_rope_f32(
         const mrope_sections sections,
         const int64_t * row_indices, const int set_rows_stride,
         const bool is_neox, const bool is_mrope, const bool is_imrope) {
+    GGML_RDNA3_KACQ();
     ggml_cuda_pdl_lc();
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1049,6 +1051,7 @@ static __global__ __launch_bounds__(64) void rdna3_rms_norm_mul_rope_fwht256_f32
         block_q5_0    * __restrict__ kv_dst   = nullptr,
         const int64_t idx_s0 = 0,
         const int64_t kv_s1_blk = 0) {
+    GGML_RDNA3_KACQ();
     constexpr int ncols = 256;
     constexpr int block_size = 64;
     const int row = blockIdx.x;
@@ -1589,6 +1592,7 @@ static __global__ __launch_bounds__(64) void rdna3_qsa_kpool_gather_mean_norm_ro
         const bool    is_neox,
         const bool    is_mrope,
         const bool    is_imrope) {
+    GGML_RDNA3_KACQ();
     const int j       = blockIdx.x;
     const int tid     = threadIdx.x; // 0..63
     const int32_t c0  = member_idxs[(int64_t) j * kpool + 0];

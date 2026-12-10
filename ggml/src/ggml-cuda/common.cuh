@@ -1470,6 +1470,10 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+class ggml_rdna3_own_dispatch;
+#endif
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1508,6 +1512,9 @@ struct ggml_backend_cuda_context {
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    std::unique_ptr<ggml_rdna3_own_dispatch> rdna3_own_dispatch;
+#endif
 
     ~ggml_backend_cuda_context();
 

@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "rdna3-kacq.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -284,6 +285,7 @@ static __global__ __launch_bounds__(256) void rdna3_scale_silu_q8_256(
         const int64_t sd1,
         const int n_tail,
         const float scale) {
+    GGML_RDNA3_KACQ();
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int tok  = blockIdx.x;
@@ -573,6 +575,7 @@ static __global__ void rdna3_dflash2_conv_k2_f32(
         const int group_size,
         const int n_groups,
         const int side) {
+    GGML_RDNA3_KACQ();
     const int h   = blockIdx.x * 256 + threadIdx.x;
     const int tok = blockIdx.y;
     if (h >= H || tok >= n_tokens) {
@@ -672,6 +675,7 @@ static __global__ __launch_bounds__(512) void rdna3_dflash2_conv_k2_add_rms_mul_
         const int n_groups,
         const int side,
         const float eps) {
+    GGML_RDNA3_KACQ();
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;
@@ -985,6 +989,7 @@ static __global__ __launch_bounds__(32) void rdna3_swiglu_q8_f32(
         const int64_t nc,
         const int64_t o0,
         const int64_t o1) {
+    GGML_RDNA3_KACQ();
     const int64_t blk  = blockIdx.x;
     const int64_t tok  = blockIdx.y;
     const int32_t lane = threadIdx.x; // 0..31

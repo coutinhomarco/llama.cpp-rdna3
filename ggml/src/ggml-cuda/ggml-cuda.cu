@@ -46,6 +46,9 @@
 #include "ggml-cuda/mmf.cuh"
 #ifdef GGML_USE_HIP
 #include "ggml-cuda/mmb.cuh"
+#if !defined(_WIN32)
+#include "ggml-cuda/rdna3-own-dispatch.cuh"
+#endif
 #endif
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -906,6 +909,13 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
         next_graph_eviction_time = time_now + 15'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != graph_key && time_now - it->second->last_used_time >= 60'000'000) {
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+                if (rdna3_own_dispatch) {
+                    for (const auto & inst : it->second->instances) {
+                        rdna3_own_dispatch->forget(inst.handle);
+                    }
+                }
+#endif
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -923,6 +933,13 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
                     oldest = cand;
                 }
             }
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+            if (rdna3_own_dispatch) {
+                for (const auto & inst : oldest->second->instances) {
+                    rdna3_own_dispatch->forget(inst.handle);
+                }
+            }
+#endif
             cuda_graphs.erase(oldest);
         }
         it = cuda_graphs.emplace(graph_key, std::make_unique<ggml_cuda_graph>()).first;
@@ -1029,6 +1046,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    if (rdna3_own_dispatch) {
+        if (streams[device][0] != nullptr) {
+            (void) cudaStreamSynchronize(streams[device][0]);
+        }
+        rdna3_own_dispatch.reset();
+    }
+#endif
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3564,6 +3589,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     }
 #endif
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    if (cuda_ctx->rdna3_own_dispatch) {
+        cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+    }
+#endif
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -3593,6 +3623,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    if (cuda_ctx->rdna3_own_dispatch) {
+        cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+    }
+#endif
 }
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
@@ -3676,6 +3711,14 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
         // wait on dst stream for the copy to complete
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+        if (cuda_ctx_src->rdna3_own_dispatch) {
+            cuda_ctx_src->rdna3_own_dispatch->mark_stream_dirty();
+        }
+        if (cuda_ctx_dst->rdna3_own_dispatch) {
+            cuda_ctx_dst->rdna3_own_dispatch->mark_stream_dirty();
+        }
+#endif
     } else {
         // src and dst are on the same backend
 #ifdef SPEC_TIMING_TRACE
@@ -3688,6 +3731,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         }
 #endif
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+        if (cuda_ctx_src->rdna3_own_dispatch) {
+            cuda_ctx_src->rdna3_own_dispatch->mark_stream_dirty();
+        }
+#endif
     }
     return true;
 }
@@ -3861,7 +3909,36 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+#ifdef GGML_USE_HIP
+static void ggml_cuda_graph_inspect_nodes(cudaGraph_t cuda_graph, ggml_cuda_graph_instance & inst) {
+    size_t n_nodes = 0;
+    CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes));
+    inst.num_kernel_nodes = n_nodes;
+    inst.all_kernels = (n_nodes > 0);
+    if (n_nodes == 0) {
+        return;
+    }
+    std::vector<cudaGraphNode_t> nodes(n_nodes);
+    CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes));
+    for (size_t i = 0; i < n_nodes; ++i) {
+        cudaGraphNodeType type;
+        CUDA_CHECK(cudaGraphNodeGetType(nodes[i], &type));
+        if (type != cudaGraphNodeTypeKernel) {
+            inst.all_kernels = false;
+            break;
+        }
+    }
+}
+#endif // GGML_USE_HIP
+
+static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    if (cuda_ctx && cuda_ctx->rdna3_own_dispatch) {
+        cuda_ctx->rdna3_own_dispatch->forget(instance.handle);
+    }
+#else
+    GGML_UNUSED(cuda_ctx);
+#endif
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -3917,7 +3994,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        ggml_cuda_graph_update_executable(cuda_ctx, graph->instances[idx], cuda_graph, cuda_ctx->device);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
@@ -3926,6 +4003,9 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     }
+#ifdef GGML_USE_HIP
+    ggml_cuda_graph_inspect_nodes(cuda_graph, graph->instances[idx]);
+#endif
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
@@ -4235,6 +4315,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+                if (cuda_ctx->rdna3_own_dispatch) {
+                    cuda_ctx->rdna3_own_dispatch->forget(graph->instances[i].handle);
+                }
+#endif
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
@@ -4247,13 +4332,55 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+        if (cuda_ctx->rdna3_own_dispatch) {
+            cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+        }
+#endif
     }
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+        const bool try_own_dispatch =
+            GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            cuda_ctx->curr_stream_no == 0 &&
+            stream_ctx.concurrent_events.empty() &&
+            ggml_rdna3_own_dispatch_enabled();
+        if (try_own_dispatch && !cuda_ctx->rdna3_own_dispatch) {
+            cuda_ctx->rdna3_own_dispatch = std::make_unique<ggml_rdna3_own_dispatch>(cuda_ctx->device, cuda_ctx->stream());
+        }
+        auto alive_fn = [&](cudaGraphExec_t x) -> bool {
+            for (const auto & kv : cuda_ctx->cuda_graphs) {
+                for (const auto & inst : kv.second->instances) {
+                    if (inst.handle == x) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        for (const auto & instance : graph->instances) {
+            if (try_own_dispatch && instance.all_kernels && instance.num_kernel_nodes > 0) {
+                cudaError_t od_err = cudaSuccess;
+                if (cuda_ctx->rdna3_own_dispatch->launch(instance.handle, instance.num_kernel_nodes, od_err, alive_fn)) {
+                    CUDA_CHECK(od_err);
+                    continue;
+                }
+            }
+            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+            if (cuda_ctx->rdna3_own_dispatch) {
+                cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+            }
+        }
+#else
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+            if (cuda_ctx->rdna3_own_dispatch) {
+                cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+            }
         }
+#endif
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -4441,6 +4568,11 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
     if (ggml_backend_is_cuda(backend)) {
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+        if (cuda_ctx->rdna3_own_dispatch) {
+            cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+        }
+#endif
     } else {
 #if 0
         // untested
