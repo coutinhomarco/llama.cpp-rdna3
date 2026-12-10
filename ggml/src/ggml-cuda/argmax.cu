@@ -12,7 +12,7 @@ static __device__ __forceinline__ bool argmax_better(const float val, const int 
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = INT_MAX;
     const float * rowx = x + row * ncols;
 

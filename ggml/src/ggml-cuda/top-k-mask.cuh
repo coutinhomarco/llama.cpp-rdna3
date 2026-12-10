@@ -17,3 +17,5 @@ bool ggml_cuda_op_rdna3_indexer_topk_compact(
     const ggml_tensor * top_k,
     const ggml_tensor * dst);
 #endif
+
+void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
