@@ -1149,6 +1149,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 ggml_backend_tensor_set_async(dev_be, dm->dev_pool_idxs, dm->h_pool_idxs.data() + (size_t) u_lo * kpool,
                         (size_t) u_lo * kpool * sizeof(int32_t), (size_t) cnt * kpool * sizeof(int32_t));
             } else {
+                if (dev_be != nullptr) {
+                    ggml_backend_synchronize(dev_be);
+                }
                 ggml_backend_tensor_set(dm->dev_pool_cells, dm->h_pool_cells.data() + u_lo,
                         (size_t) u_lo * sizeof(int32_t), (size_t) cnt * sizeof(int32_t));
                 ggml_backend_tensor_set(dm->dev_pool_idxs, dm->h_pool_idxs.data() + (size_t) u_lo * kpool,

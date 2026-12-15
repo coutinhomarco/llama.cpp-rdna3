@@ -429,7 +429,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q6_K:
 // -------------------------------------------------
         case GGML_TYPE_IQ1_M:
-            mmq_supported = GGML_CUDA_CC_IS_RDNA3(cc);
+            mmq_supported = GGML_CUDA_CC_IS_RDNA3_0(cc);
             break;
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ2_XXS:

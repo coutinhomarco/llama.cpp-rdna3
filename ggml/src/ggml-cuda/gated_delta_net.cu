@@ -781,7 +781,13 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }();
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         const int64_t hg_ratio = (H % neqk1 == 0) ? (H / neqk1) : -1;
-        if (rdna3_gdn_chunked_bf16 && GGML_CUDA_CC_IS_RDNA3_0(cc) &&
+        const bool chunked_strides_ok =
+            rq3 == 1 &&
+            src_k->nb[1] == src_q->nb[1] && src_k->nb[2] == src_q->nb[2] && src_k->nb[3] == src_q->nb[3] &&
+            (((uintptr_t) q_d & 15u) == 0) && (((uintptr_t) k_d & 15u) == 0) && (((uintptr_t) v_d & 15u) == 0) &&
+            (sq1 % 4 == 0) && (sq2 % 4 == 0) && (sq3 % 4 == 0) &&
+            (sv1 % 4 == 0) && (sv2 % 4 == 0) && (sv3 % 4 == 0);
+        if (rdna3_gdn_chunked_bf16 && GGML_CUDA_CC_IS_RDNA3_0(cc) && chunked_strides_ok &&
                 !kda && !keep_rs && !src_pend && !pro && fg.ba == nullptr &&
                 K == 1 && S_v == 128 && n_tokens >= 64 &&
                 (hg_ratio == 1 || hg_ratio == 2 || hg_ratio == 3 || hg_ratio == 4 || hg_ratio == 6 || hg_ratio == 8)) {

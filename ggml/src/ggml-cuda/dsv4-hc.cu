@@ -408,6 +408,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     int4 * mmq_q8_out = nullptr;
     const int64_t n_embd_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
 #ifdef GGML_USE_HIP
+    if (ctx.rdna3_cache.enabled) {
+        ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
+    }
     if constexpr (std::is_same_v<T, float>) {
         static const bool rdna3_gdn_mmq_norm = []() {
             const char * s = std::getenv("GGML_RDNA3_GDN_MMQ_NORM");
@@ -418,7 +421,6 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             return s && s[0] != '0';
         }();
         if (ctx.rdna3_cache.enabled) {
-            ctx.rdna3_cache.invalidate_range(dst->data, ggml_nbytes(dst));
             if (gated && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_RDNA3 &&
                     n_tokens >= 1 && n_tokens <= 8 && n_embd % 32 == 0 &&
                     n_embd_padded == n_embd &&

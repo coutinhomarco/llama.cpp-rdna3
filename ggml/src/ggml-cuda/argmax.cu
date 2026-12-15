@@ -54,7 +54,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
                 maxval = shared_maxval[lane_id];
                 argmax = shared_argmax[lane_id];
             } else {
-                maxval = -FLT_MAX;
+                maxval = -INFINITY;
                 argmax = INT_MAX;
             }
 #pragma unroll
@@ -70,7 +70,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
     }
 
     if (warp_id == 0 && lane_id == 0) {
-        dst[row] = argmax;
+        dst[row] = (argmax == INT_MAX) ? 0 : argmax;
     }
 }
 
@@ -91,7 +91,7 @@ static __global__ void argmax_f32_part(
     const int32_t beg4   = part * chunk4;
     const int32_t end4   = min(ncols4, beg4 + chunk4);
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = INT_MAX;
 
     for (int32_t i4 = beg4 + threadIdx.x; i4 < end4; i4 += blockDim.x) {
@@ -131,7 +131,7 @@ static __global__ void argmax_f32_part(
             maxval = shared_maxval[lane_id];
             argmax = shared_argmax[lane_id];
         } else {
-            maxval = -FLT_MAX;
+            maxval = -INFINITY;
             argmax = INT_MAX;
         }
 #pragma unroll
@@ -158,7 +158,7 @@ static __global__ void argmax_f32_final(
     const int32_t row = blockIdx.x;
     const int32_t tid = threadIdx.x;
 
-    float maxval = -FLT_MAX;
+    float maxval = -INFINITY;
     int   argmax = INT_MAX;
     if (tid < n_parts) {
         maxval = part_val[row * n_parts + tid];
@@ -176,7 +176,7 @@ static __global__ void argmax_f32_final(
     }
 
     if (tid == 0) {
-        dst[row] = argmax;
+        dst[row] = (argmax == INT_MAX) ? 0 : argmax;
     }
 }
 
@@ -196,7 +196,7 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    if (nrows <= 16 && ne00 >= 32768 && (ne00 & 3) == 0 && (((uintptr_t) src0_d) & 15) == 0) {
+    if (nrows <= 16 && ne00 >= 32768 && ne00 <= INT32_MAX && (ne00 & 3) == 0 && (((uintptr_t) src0_d) & 15) == 0) {
         constexpr int32_t n_parts = 16;
         ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * n_parts);
         ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * n_parts);

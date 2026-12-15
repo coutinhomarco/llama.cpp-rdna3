@@ -3779,12 +3779,13 @@ llm_graph_params llama_context::graph_params(
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype,
                     ggml_backend_sched_t   sched_override) const {
+    ggml_backend_sched_t target_sched = sched_override ? sched_override : sched.get();
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
-        /*.sched       =*/ sched_override ? sched_override : sched.get(),
+        /*.sched       =*/ target_sched,
         /*.backend_cpu =*/ backend_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
@@ -3800,7 +3801,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.greedy_argmax_only =*/ greedy_argmax_only && n_outputs > 0 && sampling.samplers.empty(),
         /*.logits_top_k       =*/ (!greedy_argmax_only && n_outputs > 0 && sampling.samplers.empty()) ? logits_top_k : 0,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(target_sched),
         /*.res         =*/ res,
     };
 }
@@ -3827,6 +3828,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    active_sched_last = sched.get();
     return graph_compute_with_sched(sched.get(), gf, batched);
 }
 
@@ -3964,8 +3966,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t target_sched) const {
+    ggml_backend_sched_t cb_sched = target_sched ? target_sched : sched.get();
+    return [&, cb_sched](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
@@ -3982,7 +3985,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            ggml_backend_sched_set_tensor_backend(cb_sched, cur, backend.get());
                         }
                     }
                 }

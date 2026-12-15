@@ -520,6 +520,50 @@ struct ggml_backend_cuda_context {
     };
     rdna3_def_gdn_gates_state rdna3_def_gdn_gates;
 
+    struct rdna3_def_moe_red_state {
+        const ggml_cgraph * cg            = nullptr;
+        const ggml_tensor * moe_dst       = nullptr;
+        const ggml_tensor * experts       = nullptr;
+        const ggml_tensor * weights       = nullptr;
+        int                 n_expert_used = 0;
+        void clear() { cg = nullptr; moe_dst = nullptr; experts = nullptr; weights = nullptr; n_expert_used = 0; }
+    };
+    rdna3_def_moe_red_state rdna3_def_moe_red;
+
+    struct rdna3_def_fill_tkm_state {
+        const ggml_cgraph * cg    = nullptr;
+        const ggml_tensor * tkm_n = nullptr;
+        float               val   = 0.0f;
+        void clear() { cg = nullptr; tkm_n = nullptr; val = 0.0f; }
+    };
+    rdna3_def_fill_tkm_state rdna3_def_fill_tkm;
+
+    struct rdna3_active_sparse_fa_state {
+        const ggml_cgraph * cg   = nullptr;
+        const ggml_tensor * fa_n = nullptr;
+        void clear() { cg = nullptr; fa_n = nullptr; }
+    };
+    rdna3_active_sparse_fa_state rdna3_active_sparse_fa;
+
+    struct rdna3_def_v_fwht_state {
+        const ggml_cgraph * cg    = nullptr;
+        const ggml_tensor * sr_n  = nullptr;
+        const ggml_tensor * v_raw = nullptr;
+        void clear() { cg = nullptr; sr_n = nullptr; v_raw = nullptr; }
+    };
+    rdna3_def_v_fwht_state rdna3_def_v_fwht;
+
+    void clear_rdna3_deferred_fusions() {
+        rdna3_def_gdn_gates.clear();
+        rdna3_def_moe_red.clear();
+        rdna3_def_fill_tkm.clear();
+        rdna3_active_sparse_fa.clear();
+        rdna3_def_v_fwht.clear();
+    }
+
+    void * rdna3_mmb_state = nullptr;
+    void * rdna3_rocblas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+
     uint32_t * rdna3_router_counters[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
 
     uint32_t * ensure_rdna3_router_counter(int dev, int s_no) {

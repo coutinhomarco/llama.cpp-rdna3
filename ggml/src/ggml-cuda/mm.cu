@@ -171,21 +171,39 @@ static int32_t ggml_hip_lookup_rocblas_sol(int m, int n, int k, ggml_type comp_t
     return 0;
 }
 
+void ggml_hip_destroy_rocblas_handles(ggml_backend_cuda_context & ctx) {
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (ctx.rdna3_rocblas_handles[d][s] != nullptr) {
+                (void) rocblas_destroy_handle(static_cast<rocblas_handle>(ctx.rdna3_rocblas_handles[d][s]));
+                ctx.rdna3_rocblas_handles[d][s] = nullptr;
+            }
+        }
+    }
+}
+
 static bool ggml_hip_try_rocblas_tuned(
-        int device, cudaStream_t stream, int m, int n, int k,
+        ggml_backend_cuda_context & ctx, cudaStream_t stream, int m, int n, int k,
         const void * alpha, const void * a, int lda, const void * b, int ldb,
         const void * beta, void * c, int ldc, ggml_type comp_type, bool f32_out) {
     const int32_t sol_id = ggml_hip_lookup_rocblas_sol(m, n, k, comp_type, f32_out);
     if (sol_id == 0) {
         return false;
     }
-    static rocblas_handle rb_handles[GGML_CUDA_MAX_DEVICES] = {};
-    if (!rb_handles[device]) {
-        if (rocblas_create_handle(&rb_handles[device]) != rocblas_status_success) {
+    const int device = ctx.device;
+    const int s_no   = ctx.curr_stream_no;
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || s_no < 0 || s_no >= GGML_CUDA_MAX_STREAMS) {
+        return false;
+    }
+    void *& slot = ctx.rdna3_rocblas_handles[device][s_no];
+    if (!slot) {
+        rocblas_handle h = nullptr;
+        if (rocblas_create_handle(&h) != rocblas_status_success) {
             return false;
         }
+        slot = h;
     }
-    rocblas_handle rb_h = rb_handles[device];
+    rocblas_handle rb_h = static_cast<rocblas_handle>(slot);
     rocblas_set_stream(rb_h, stream);
     const rocblas_datatype dt_ab = (comp_type == GGML_TYPE_BF16) ? rocblas_datatype_bf16_r : rocblas_datatype_f16_r;
     const rocblas_datatype dt_cd = f32_out ? rocblas_datatype_f32_r : dt_ab;
@@ -358,7 +376,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc) &&
                 cu_data_type_a == traits::data_type && cu_data_type_b == traits::data_type &&
                 (cu_data_type == CUDA_R_32F || cu_data_type == traits::data_type) &&
-                ggml_hip_try_rocblas_tuned(ctx.device, main_stream, (int) ne01, (int) ne11, (int) ne10,
+                ggml_hip_try_rocblas_tuned(ctx, main_stream, (int) ne01, (int) ne11, (int) ne10,
                     alpha, src0_ptr, (int) s01, src1_ptr, (int) s11,
                     beta, dst_ptr, (int) ldc, compute_type, cu_data_type == CUDA_R_32F)) {
             // Executed via tuned rocBLAS Tensile solution

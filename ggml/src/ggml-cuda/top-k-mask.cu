@@ -971,7 +971,7 @@ bool ggml_cuda_op_rdna3_indexer_topk_compact(
     const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
     const int64_t n_extra = extra  ? extra->ne[0]  : 0;
     const int64_t B       = dst->ne[1];
-    if (n_top <= 0 || n_pool <= 0 || (blocks && blocks->ne[1] != n_pool) ||
+    if (n_top <= 0 || n_pool <= 0 || n_pool > (1LL << 20) || (blocks && blocks->ne[1] != n_pool) ||
         n_top * n_blk + n_extra > sb.MAX_ACTIVE) {
         return false;
     }

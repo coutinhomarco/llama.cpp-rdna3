@@ -893,7 +893,20 @@ __device__ __forceinline__ void mmb_tile_gemm(const uint8_t * __restrict__ Wbase
     auto store_lds_a = [&](int ksh, const int abo) {
 #pragma unroll
         for (int i = 0; i < A_ITEMS; ++i) { const int row = SPLIT_A ? (tid % BM) : (tid + i * MMB_NT); if (row < BM) {
-            if constexpr (WTYPE == 0) mmb_dq_row36(a0[i], a1[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
+            if (row >= a_rows) {
+                if constexpr (SPLIT_A) {
+                    constexpr int PARTS = MMB_NT / BM;
+                    constexpr int U32_PER_PART = (MMB_BK / 2) / PARTS;
+                    const int part = tid / BM;
+                    uint32_t * d = (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE);
+#pragma unroll
+                    for (int u = 0; u < U32_PER_PART; ++u) d[part * U32_PER_PART + u] = 0u;
+                } else {
+                    uint4 * d = (uint4 *)(As + (abo + row) * MMB_LDS_STRIDE);
+#pragma unroll
+                    for (int u = 0; u < MMB_BK / 8; ++u) d[u] = make_uint4(0, 0, 0, 0);
+                }
+            } else if constexpr (WTYPE == 0) mmb_dq_row36(a0[i], a1[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 1) mmb_dq_row68(a0[i], a1[i], a3[i], a4[i], a2[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 3) mmb_dq_row_q4k(a0[i], a1[i], a3[i], ksh, (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
             else if constexpr (WTYPE == 4) mmb_dq_row_q5_1(a0[i], a1[i], a3[i], (uint32_t *)(As + (abo + row) * MMB_LDS_STRIDE));
@@ -1094,19 +1107,19 @@ struct mmb_act_cache_state {
     std::vector<mmb_act_cache_entry> entries;
 };
 
-static std::unordered_map<const ggml_backend_cuda_context *, mmb_act_cache_state> g_mmb_states;
-static const ggml_backend_cuda_context * g_mmb_active_ctx = nullptr;
-
-static mmb_act_cache_state & mmb_state() {
-    static mmb_act_cache_state dummy;
-    if (!g_mmb_active_ctx) {
-        return dummy;
+static mmb_act_cache_state & mmb_state_ensure(ggml_backend_cuda_context & ctx) {
+    if (!ctx.rdna3_mmb_state) {
+        ctx.rdna3_mmb_state = new mmb_act_cache_state();
     }
-    return g_mmb_states[g_mmb_active_ctx];
+    return *static_cast<mmb_act_cache_state *>(ctx.rdna3_mmb_state);
+}
+
+static mmb_act_cache_state * mmb_state_get(ggml_backend_cuda_context & ctx) {
+    return static_cast<mmb_act_cache_state *>(ctx.rdna3_mmb_state);
 }
 
 static const uint16_t * mmb_bf16_activation(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const size_t n, cudaStream_t stream) {
-    auto & entries = mmb_state().entries;
+    auto & entries = mmb_state_ensure(ctx).entries;
     for (auto & e : entries) {
         if (e.valid && e.data == src1->data && e.n == n && e.buf) {
             return e.buf->get();
@@ -1157,23 +1170,22 @@ static const uint16_t * mmb_bf16_activation(ggml_backend_cuda_context & ctx, con
 
 } // namespace
 
-void ggml_cuda_mmb_set_active_ctx(const ggml_backend_cuda_context * ctx) {
-    g_mmb_active_ctx = ctx;
-}
-
-void ggml_cuda_mmb_begin_graph() {
-    for (auto & e : mmb_state().entries) {
-        e.valid = false;
+void ggml_cuda_mmb_begin_graph(ggml_backend_cuda_context & ctx) {
+    if (auto * st = mmb_state_get(ctx)) {
+        for (auto & e : st->entries) {
+            e.valid = false;
+        }
     }
 }
 
-void ggml_cuda_mmb_invalidate_range(const void * ptr, size_t bytes) {
-    if (!ptr || bytes == 0 || !g_mmb_active_ctx) {
+void ggml_cuda_mmb_invalidate_range(ggml_backend_cuda_context & ctx, const void * ptr, size_t bytes) {
+    auto * st = mmb_state_get(ctx);
+    if (!st || !ptr || bytes == 0) {
         return;
     }
     const uintptr_t w0 = (uintptr_t) ptr;
     const uintptr_t w1 = w0 + bytes;
-    for (auto & e : mmb_state().entries) {
+    for (auto & e : st->entries) {
         if (!e.valid || !e.data) {
             continue;
         }
@@ -1185,34 +1197,26 @@ void ggml_cuda_mmb_invalidate_range(const void * ptr, size_t bytes) {
     }
 }
 
-void ggml_cuda_mmb_end_graph(const ggml_backend_cuda_context * ctx) {
-    auto it = g_mmb_states.find(ctx);
-    if (it == g_mmb_states.end()) {
+void ggml_cuda_mmb_end_graph(ggml_backend_cuda_context & ctx) {
+    auto * st = mmb_state_get(ctx);
+    if (!st) {
         return;
     }
-    auto & entries = it->second.entries;
-    while (!entries.empty()) {
-        entries.pop_back();
+    while (!st->entries.empty()) {
+        st->entries.pop_back();
     }
 }
 
-void ggml_cuda_mmb_destroy_ctx(const ggml_backend_cuda_context * ctx) {
-    ggml_cuda_mmb_end_graph(ctx);
-    g_mmb_states.erase(ctx);
-    if (g_mmb_active_ctx == ctx) {
-        g_mmb_active_ctx = nullptr;
+void ggml_cuda_mmb_destroy_ctx(ggml_backend_cuda_context & ctx) {
+    auto * st = mmb_state_get(ctx);
+    if (!st) {
+        return;
     }
-}
-
-void ggml_cuda_mmb_release_all() {
-    for (auto & kv : g_mmb_states) {
-        auto & entries = kv.second.entries;
-        while (!entries.empty()) {
-            entries.pop_back();
-        }
+    while (!st->entries.empty()) {
+        st->entries.pop_back();
     }
-    g_mmb_states.clear();
-    g_mmb_active_ctx = nullptr;
+    delete st;
+    ctx.rdna3_mmb_state = nullptr;
 }
 
 bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
@@ -1220,6 +1224,9 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
         return false;
     }
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if ((((uintptr_t) src1->data & 15u) != 0) || (((uintptr_t) dst->data & 15u) != 0)) {
         return false;
     }
     if (src0->ne[2] != 1 || src0->ne[3] != 1) {

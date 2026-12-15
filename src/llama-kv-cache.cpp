@@ -904,6 +904,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 std::any_of(layers.begin(), layers.end(), [&](const auto & layer) {
                     return hparams.has_rope(layer.il);
                 })) {
+            // ensure any prior async decode on active_sched_last has finished before reusing/resetting the shared compute buffer
+            llama_synchronize(lctx);
+
             ggml_backend_sched_reset(sched);
 
             auto * res = lctx->get_gf_res_reserve();

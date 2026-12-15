@@ -1084,7 +1084,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #endif
     }
 #ifdef GGML_USE_HIP
-    ggml_cuda_mmb_destroy_ctx(this);
+    ggml_hip_destroy_rocblas_handles(*this);
+    ggml_cuda_mmb_destroy_ctx(*this);
     rdna3_cache.destroy();
     rdna3_qsa_sparse.destroy();
     destroy_rdna3_router_counters();
@@ -3346,7 +3347,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_RDNA3 &&
                     stream_ctx.concurrent_events.empty();
                 cuda_ctx->rdna3_cache.reset(can_cache);
-                cuda_ctx->rdna3_def_gdn_gates.clear();
+                cuda_ctx->clear_rdna3_deferred_fusions();
                 cuda_ctx->rdna3_dflash2_vocab_lut = nullptr;
                 for (int ni = cgraph->n_nodes - 1; ni >= 0; --ni) {
                     const ggml_tensor * nd = cgraph->nodes[ni];
@@ -3366,7 +3367,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (t->ne[3] > 0) {
                     span = std::max(span, size_t(t->nb[3]) * size_t(t->ne[3]));
                 }
-                ggml_cuda_mmb_invalidate_range(t->data, span);
+                ggml_cuda_mmb_invalidate_range(*cuda_ctx, t->data, span);
             };
             const auto rdna3_invalidate_node = [&](const ggml_tensor * t) {
                 if (!cuda_ctx->rdna3_cache.enabled || !t || ggml_cuda_is_view_or_noop(t)) {
@@ -3436,6 +3437,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip < 0) {
+#ifdef GGML_USE_HIP
+                    rdna3_mmb_invalidate_node(node);
+                    rdna3_invalidate_node(node);
+#endif
                     continue;
                 }
 
@@ -3611,11 +3616,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 #ifdef GGML_USE_HIP
-    ggml_cuda_mmb_set_active_ctx(cuda_ctx);
-    ggml_cuda_mmb_begin_graph();
+    ggml_cuda_mmb_begin_graph(*cuda_ctx);
     struct per_graph_mmb_yield {
-        const ggml_backend_cuda_context * c;
-        ~per_graph_mmb_yield() { ggml_cuda_mmb_end_graph(c); }
+        ggml_backend_cuda_context * c;
+        ~per_graph_mmb_yield() { ggml_cuda_mmb_end_graph(*c); }
     } mmb_yield{cuda_ctx};
 #endif
 
@@ -3752,7 +3756,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #endif
 
 #ifdef GGML_USE_HIP
-    cuda_ctx->rdna3_def_gdn_gates.clear();
+    cuda_ctx->clear_rdna3_deferred_fusions();
     cuda_ctx->rdna3_dflash2_vocab_lut = nullptr;
 #endif
     // [TAG_CONVERT_SCRATCH]

@@ -34,6 +34,9 @@ struct ggml_cuda_mm_fusion_args_device {
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
+#ifdef GGML_USE_HIP
+void ggml_hip_destroy_rocblas_handles(ggml_backend_cuda_context & ctx);
+#endif
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 

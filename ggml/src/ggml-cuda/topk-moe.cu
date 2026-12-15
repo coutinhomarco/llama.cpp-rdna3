@@ -608,6 +608,7 @@ static __global__ void rdna3_moe_router_topk_256(
             __hip_atomic_store(&logits[wave * 256 + e], v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
+    __threadfence();
     __syncthreads();
 
     __shared__ uint32_t s_done;

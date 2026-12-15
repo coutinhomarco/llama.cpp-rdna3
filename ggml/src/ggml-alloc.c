@@ -1007,8 +1007,15 @@ static bool ggml_gallocr_reserve_n_impl(
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
             }
-            ggml_vbuffer_free(galloc->buffers[i]);
-            galloc->buffers[i] = NULL;
+            struct vbuffer * old_buf = galloc->buffers[i];
+            ggml_vbuffer_free(old_buf);
+            if (old_buf != NULL) {
+                for (int k = 0; k < galloc->n_buffers; k++) {
+                    if (galloc->buffers[k] == old_buf) {
+                        galloc->buffers[k] = NULL;
+                    }
+                }
+            }
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
             if (!no_alloc) {

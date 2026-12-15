@@ -1564,6 +1564,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+#ifdef GGML_USE_HIP
 static bool rdna3_tensors_column_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
     if (!ggml_cuda_tensors_overlap(a, b)) {
         return true;
@@ -1586,6 +1587,7 @@ static bool rdna3_tensors_column_disjoint(const ggml_tensor * a, const ggml_tens
     }
     return false;
 }
+#endif
 
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
@@ -4463,35 +4465,6 @@ static __global__ __launch_bounds__(512) void rdna3_shgate_hc_post_rms_norm_mul_
 #endif
 
 #ifdef GGML_USE_HIP
-struct rdna3_deferred_moe_red_t {
-    const ggml_cgraph * cg            = nullptr;
-    const ggml_tensor * moe_dst       = nullptr;
-    const ggml_tensor * experts       = nullptr;
-    const ggml_tensor * weights       = nullptr;
-    int                 n_expert_used = 0;
-};
-static thread_local rdna3_deferred_moe_red_t rdna3_deferred_moe_red;
-
-struct rdna3_deferred_fill_tkm_t {
-    const ggml_cgraph * cg    = nullptr;
-    const ggml_tensor * tkm_n = nullptr;
-    float               val   = 0.0f;
-};
-static thread_local rdna3_deferred_fill_tkm_t rdna3_deferred_fill_tkm;
-
-struct rdna3_active_sparse_fa_t {
-    const ggml_cgraph * cg   = nullptr;
-    const ggml_tensor * fa_n = nullptr;
-};
-static thread_local rdna3_active_sparse_fa_t rdna3_active_sparse_fa;
-
-struct rdna3_deferred_v_fwht_t {
-    const ggml_cgraph * cg    = nullptr;
-    const ggml_tensor * sr_n  = nullptr;
-    const ggml_tensor * v_raw = nullptr;
-};
-static thread_local rdna3_deferred_v_fwht_t rdna3_deferred_v_fwht;
-
 static int rdna3_find_shgate_for_moe_red(const ggml_cgraph * cgraph, int i, const ggml_cuda_moe_weighted_reduction_match & match) {
     if (match.expert_scale != nullptr || !match.experts || !match.weights || !match.dst) {
         return -1;
@@ -4728,7 +4701,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                             }
                         }
                         if (ok) {
-                            rdna3_deferred_moe_red = { cgraph, match.dst, match.experts, match.weights, (int) match.experts->ne[1] };
+                            cuda_ctx->rdna3_def_moe_red = { cgraph, match.dst, match.experts, match.weights, (int) match.experts->ne[1] };
                             rdna3_fusion_hit("WS4c2_defer_moe_red_to_shgate");
                             return match.node_count - 1;
                         }
@@ -5590,7 +5563,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                                         !ggml_cuda_tensors_overlap(tkm_n, score) &&
                                         (!blocks || !ggml_cuda_tensors_overlap(tkm_n, blocks)) &&
                                         (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
-                                        rdna3_deferred_fill_tkm = { cgraph, tkm_n, fill_val };
+                                        cuda_ctx->rdna3_def_fill_tkm = { cgraph, tkm_n, fill_val };
                                         rdna3_fusion_hit("WS4b2_defer_fill_tkm");
                                         return -1;
                                     }
@@ -5654,7 +5627,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                                     }
                                 }
                                 if (safe && found_view && found_resh) {
-                                    rdna3_deferred_v_fwht = { cgraph, sr_n, v_raw };
+                                    cuda_ctx->rdna3_def_v_fwht = { cgraph, sr_n, v_raw };
                                     rdna3_fusion_hit("WS4b4_defer_v_fwht64");
                                     return -1;
                                 }
@@ -5665,9 +5638,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
             if (node->op == GGML_OP_SET_ROWS &&
-                rdna3_deferred_v_fwht.cg == cgraph && rdna3_deferred_v_fwht.sr_n == node) {
-                const ggml_tensor * v_raw = rdna3_deferred_v_fwht.v_raw;
-                rdna3_deferred_v_fwht.sr_n = nullptr;
+                cuda_ctx->rdna3_def_v_fwht.cg == cgraph && cuda_ctx->rdna3_def_v_fwht.sr_n == node) {
+                const ggml_tensor * v_raw = cuda_ctx->rdna3_def_v_fwht.v_raw;
+                cuda_ctx->rdna3_def_v_fwht.clear();
                 const int32_t n_blk64 = (int32_t) (node->ne[0] / 64);
                 const int32_t n_tok   = (int32_t) node->src[0]->ne[1];
                 const int64_t idx_s0  = node->src[1]->nb[0] / sizeof(int64_t);
@@ -5838,12 +5811,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // WS-18A: Consume compact kv_rows produced by WS-18B in RDNA3 GQA=8 Q5_0/Q4_0 Sparse Flash Attention
     if (node->op == GGML_OP_FLASH_ATTN_EXT &&
-        rdna3_active_sparse_fa.cg == cgraph && rdna3_active_sparse_fa.fa_n == node) {
-        rdna3_active_sparse_fa.fa_n = nullptr;
-        if (ggml_cuda_flash_attn_ext_rdna3_qsa_gqa8(*cuda_ctx, node)) {
-            rdna3_fusion_hit("WS18A_qsa_sparse_fa_gqa8_q5_0_q4_0");
-            return -1;
-        }
+        cuda_ctx->rdna3_active_sparse_fa.cg == cgraph && cuda_ctx->rdna3_active_sparse_fa.fa_n == node) {
+        cuda_ctx->rdna3_active_sparse_fa.clear();
+        const bool ok = ggml_cuda_flash_attn_ext_rdna3_qsa_gqa8(*cuda_ctx, node);
+        GGML_ASSERT(ok && "WS-18A must succeed whenever WS-18B skipped writing dense TOP_K_MASK");
+        rdna3_fusion_hit("WS18A_qsa_sparse_fa_gqa8_q5_0_q4_0");
+        return -1;
     }
 
     // Phase 4E-2: Fused Indexer TOP_K + [VIEW*] + TOP_K_MASK (GGML_RDNA3_FUSE_INDEXER_TOPK=1, eliminates k_argsort + copyBufferRectAligned)
@@ -5866,10 +5839,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[2]) &&
                     (!tkm_n->src[3] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[3])) &&
                     (!tkm_n->src[4] || !ggml_cuda_tensors_overlap(tkm_n, tkm_n->src[4]))) {
-                    const bool use_const_m = (rdna3_deferred_fill_tkm.cg == cgraph && rdna3_deferred_fill_tkm.tkm_n == tkm_n);
-                    const float const_m_val = use_const_m ? rdna3_deferred_fill_tkm.val : 0.0f;
+                    const bool use_const_m = (cuda_ctx->rdna3_def_fill_tkm.cg == cgraph && cuda_ctx->rdna3_def_fill_tkm.tkm_n == tkm_n);
+                    const float const_m_val = use_const_m ? cuda_ctx->rdna3_def_fill_tkm.val : 0.0f;
                     if (use_const_m) {
-                        rdna3_deferred_fill_tkm.tkm_n = nullptr;
+                        cuda_ctx->rdna3_def_fill_tkm.clear();
                     }
 
                     // WS-18B + WS-18A: If tkm_n is consumed solely by a long-context (>2048) QSA Q5_0/Q4_0 GQA=8
@@ -5928,12 +5901,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                                     float max_bias = 0.0f, logit_softcap = 0.0f;
                                     memcpy(&max_bias,      (const float *) kn->op_params + 1, sizeof(float));
                                     memcpy(&logit_softcap, (const float *) kn->op_params + 2, sizeof(float));
+                                    static const bool wide_sk = []() {
+                                        const char * s = std::getenv("GGML_RDNA3_QSA_SPLITK_WIDE");
+                                        return !s || std::strcmp(s, "0") != 0;
+                                    }();
+                                    const int64_t eff_max_slices = wide_sk ? ggml_backend_cuda_context::rdna3_qsa_sparse_buf::MAX_SLICES : 1024;
                                     if (Q && K && V && kn->type == GGML_TYPE_F32 &&
                                         Q->type == GGML_TYPE_F32 && K->type == GGML_TYPE_Q5_0 && V->type == GGML_TYPE_Q4_0 &&
                                         Q->ne[0] == 256 && K->ne[0] == 256 && V->ne[0] == 256 &&
                                         K->ne[1] > 2048 && K->ne[1] == tkm_n->ne[0] &&
                                         Q->ne[1] == tkm_n->ne[1] &&
                                         K->ne[2] > 0 && Q->ne[2] == K->ne[2] * 8 && V->ne[2] == K->ne[2] &&
+                                        Q->ne[1] * Q->ne[2] <= eff_max_slices &&
                                         Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
                                         kn->src[4] == nullptr && kn->src[5] == nullptr &&
                                         max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -5947,7 +5926,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         }
                         if (matched_fa != nullptr) {
                             if (ggml_cuda_op_rdna3_indexer_topk_compact(*cuda_ctx, node, tkm_n)) {
-                                rdna3_active_sparse_fa = { cgraph, matched_fa };
+                                cuda_ctx->rdna3_active_sparse_fa = { cgraph, matched_fa };
                                 rdna3_fusion_hit("WS18B_qsa_topk_compact");
                                 return j2 - i;
                             }
@@ -6086,10 +6065,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         !ggml_cuda_tensors_overlap(hc_post, moe) &&
                         !ggml_cuda_tensors_overlap(hc_post, view_p) &&
                         resid_safe) {
-                        const bool has_deferred_moe = (rdna3_deferred_moe_red.cg == cgraph && rdna3_deferred_moe_red.moe_dst == moe);
-                        const float4 * def_experts = has_deferred_moe ? static_cast<const float4 *>(rdna3_deferred_moe_red.experts->data) : nullptr;
-                        const float  * def_weights = has_deferred_moe ? static_cast<const float  *>(rdna3_deferred_moe_red.weights->data) : nullptr;
-                        const int      def_nexp    = has_deferred_moe ? rdna3_deferred_moe_red.n_expert_used : 0;
+                        const bool has_deferred_moe = (cuda_ctx->rdna3_def_moe_red.cg == cgraph && cuda_ctx->rdna3_def_moe_red.moe_dst == moe);
+                        const float4 * def_experts = has_deferred_moe ? static_cast<const float4 *>(cuda_ctx->rdna3_def_moe_red.experts->data) : nullptr;
+                        const float  * def_weights = has_deferred_moe ? static_cast<const float  *>(cuda_ctx->rdna3_def_moe_red.weights->data) : nullptr;
+                        const int      def_nexp    = has_deferred_moe ? cuda_ctx->rdna3_def_moe_red.n_expert_used : 0;
                         // Phase 4D-3b: Extend 4C-2b to absorb immediately following RMS_NORM + MUL(w_norm) + Q8_1 cache (35x/step)
                         static const bool en_hc_pre_mlp = []() {
                             const char * s = std::getenv("GGML_RDNA3_FUSE_HC_PRE_MLP");
@@ -6134,7 +6113,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                                         size_t(8192) * sizeof(float), uint8_t(0), q8_bytes));
                                 }
                                 if (has_deferred_moe) {
-                                    rdna3_deferred_moe_red.moe_dst = nullptr;
+                                    cuda_ctx->rdna3_def_moe_red.clear();
                                     rdna3_shgate_hc_post_rms_norm_mul_q8_2048<true><<<dim3(4, int(mm_node->ne[1])), 512, 0, cuda_ctx->stream()>>>(
                                         static_cast<const float *>(w->data),
                                         static_cast<const float *>(x->data),
@@ -6193,7 +6172,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         }
                         cuda_ctx->rdna3_cache.invalidate_range(hc_post->data, ggml_nbytes(hc_post));
                         if (has_deferred_moe) {
-                            rdna3_deferred_moe_red.moe_dst = nullptr;
+                            cuda_ctx->rdna3_def_moe_red.clear();
                             rdna3_shgate_dsv4_hc_post_f32<true><<<dim3(int(mm_node->ne[1])), 256, 0, cuda_ctx->stream()>>>(
                                 static_cast<const float *>(w->data),
                                 static_cast<const float *>(x->data),
