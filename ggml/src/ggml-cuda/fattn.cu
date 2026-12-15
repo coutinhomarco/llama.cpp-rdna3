@@ -10,6 +10,9 @@
 #include "fattn-qsa-gqa8.cuh"
 #include "fattn.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -961,8 +964,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_VEC;
     }
 
-    // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
-    if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
+    // On RDNA4 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns (tuned on RDNA4).
+    // On RDNA3, WMMA flash_attn_ext_f16 (+ OwnDispatch KACQ) is preferred by default; opt in via GGML_RDNA3_FATTN_TILE_QUANT=1.
+    static const bool rdna3_fattn_tile_quant = []() {
+        const char * s = std::getenv("GGML_RDNA3_FATTN_TILE_QUANT");
+        return s && s[0] != '\0' && std::strcmp(s, "0") != 0;
+    }();
+    if ((GGML_CUDA_CC_IS_RDNA4(cc) || (GGML_CUDA_CC_IS_RDNA3(cc) && rdna3_fattn_tile_quant)) &&
+            ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
         return BEST_FATTN_KERNEL_TILE;
     }
 

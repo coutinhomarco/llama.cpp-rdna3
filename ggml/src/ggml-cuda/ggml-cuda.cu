@@ -2679,6 +2679,11 @@ static bool ggml_backend_cuda_set_tensors_staged_async(
     CUDA_CHECK(cudaEventRecord(slot.ev, stream));
     slot.used = true;
     ring.cur = (ring.cur + 1) % rdna3_h2d_staging_ring::N_SLOTS;
+#if defined(GGML_USE_HIP) && !defined(_WIN32)
+    if (cuda_ctx->rdna3_own_dispatch) {
+        cuda_ctx->rdna3_own_dispatch->mark_stream_dirty();
+    }
+#endif
     return true;
 }
 
@@ -3066,9 +3071,12 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
-        // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
+        // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data.
+        // Clear prop.node.extra after capturing scratch->data so host-side ggml_tensor* address changes on
+        // graph rebuilds do not trigger spurious CUDA graph re-captures or warmup resets.
         if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
+            prop.node.extra = nullptr;
         }
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {

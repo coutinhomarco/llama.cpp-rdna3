@@ -7209,6 +7209,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         int last; // the last node that may read the converted rows, -1 if none
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
+    std::vector<ggml_tensor *> producer_order;
 
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -7224,7 +7225,12 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        auto [it, inserted] = producers.emplace(mul, producer_info{ i, -1 });
+        if (inserted) {
+            producer_order.push_back(mul);
+        } else {
+            it->second = { i, -1 };
+        }
     }
 
     if (producers.empty()) {
@@ -7247,7 +7253,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
     }
 
-    for (auto & [producer, info] : producers) {
+    // Iterate in deterministic graph-node order so scratch tensor offsets are stable across rebuilds.
+    for (ggml_tensor * producer : producer_order) {
+        const auto & info = producers[producer];
         if (info.last < 0) {
             continue;
         }
@@ -7255,7 +7263,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
-        const_cast<ggml_tensor *>(producer)->extra = scratch;
-        scratch->extra = const_cast<ggml_tensor *>(producer);
+        producer->extra = scratch;
+        scratch->extra = producer;
     }
 }

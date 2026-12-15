@@ -2227,7 +2227,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ggml_backend_sched_t active_sched = sched.get();
     llm_graph_result * res = nullptr;
 
-    const bool can_share_child_sched = sched && !(moe_cache && moe_cache->borrow_active());
+    const bool share_compute_buffers = []() {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (env && atoi(env) == 0) {
+            return false;
+        }
+        const char * legacy_env = getenv("LLAMA_SHARE_DRAFT_SCRATCH");
+        if (legacy_env && atoi(legacy_env) == 0) {
+            return false;
+        }
+        return true;
+    }();
+    const bool can_share_child_sched = sched && share_compute_buffers && !(moe_cache && moe_cache->borrow_active());
 
     if (use_embd_row_slot) {
         if (!sched_embd_row) {
@@ -2270,6 +2281,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 #ifdef SPEC_TIMING_TRACE
     bool spec_reused = false;
 #endif
+    // When switching between schedulers of the same context (e.g. sched_embd_row DFT_KV -> sched DFT_FWD,
+    // or sched -> sched_adaptive_b), synchronize the previous scheduler before either graph allocation
+    // or set_inputs() (which uses cudaStreamPerThread and does not serialize with non-blocking streams).
+    if (active_sched_last != nullptr && active_sched != active_sched_last) {
+        synchronize();
+    }
+
     const bool is_active = use_embd_row_slot
         ? gf_res_embd_row_active
         : (adaptive_b_idx >= 0 ? gf_res_adaptive_b_active[adaptive_b_idx] : (gf_res_prev_active == res));
@@ -2311,9 +2329,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (active_sched_last != nullptr && active_sched != active_sched_last) {
-            synchronize();
-        }
         if (!ggml_backend_sched_alloc_graph(active_sched, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks

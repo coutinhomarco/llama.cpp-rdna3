@@ -1918,6 +1918,17 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // Evict GPU-uploaded tensor pages from the Linux page cache immediately so large
+                // GPU weight shards do not push retained CPU-mapped tables (token_embd / PLE) out of RAM.
+                // Skip if the range overlaps an already-retained CPU-mapped tensor (e.g. tied output/token_embd).
+                if (use_mmap && !check_tensors && !ggml_backend_buffer_is_host(cur->buffer)) {
+                    const auto & used = mmaps_used[weight->idx];
+                    const bool overlaps_cpu = used.first < used.second &&
+                        weight->offs < used.second && (weight->offs + n_size) > used.first;
+                    if (!overlaps_cpu) {
+                        mappings.at(weight->idx)->evict_fragment(weight->offs, weight->offs + n_size, files.at(weight->idx).get());
+                    }
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);

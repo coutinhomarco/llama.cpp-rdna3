@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
@@ -707,6 +708,34 @@ struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
 
+#ifdef __linux__
+    static bool evict_gpu_enabled() {
+        static const bool enabled = []() {
+            const char * s = std::getenv("GGML_RDNA3_MMAP_EVICT_GPU");
+            return !s || std::strcmp(s, "0") != 0;
+        }();
+        return enabled;
+    }
+
+    static size_t linux_mem_available_bytes() {
+        FILE * f = std::fopen("/proc/meminfo", "r");
+        if (!f) {
+            return 0;
+        }
+        size_t avail_kb = 0;
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long val = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
+                avail_kb = (size_t) val;
+                break;
+            }
+        }
+        std::fclose(f);
+        return avail_kb * 1024ULL;
+    }
+#endif
+
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
         int fd = file->file_id();
@@ -716,6 +745,12 @@ struct llama_mmap::impl {
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
+        }
+        // When GGML_RDNA3_MMAP_EVICT_GPU is active, avoid MAP_POPULATE / upfront WILLNEED on the
+        // entire file before we know which tensors go to GPU vs stay CPU-mapped; otherwise loading
+        // a 15+ GiB GPU shard evicts 20+ GiB CPU-mapped PLE tables from Linux page cache.
+        if (evict_gpu_enabled()) {
+            prefetch = 0;
         }
         // MAP_POPULATE would fault in the lazy ranges too
         if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
@@ -787,11 +822,7 @@ struct llama_mmap::impl {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
 #ifdef __linux__
-        static const bool evict_unmapped = []() {
-            const char * s = std::getenv("GGML_RDNA3_MMAP_EVICT_GPU");
-            return !s || std::strcmp(s, "0") != 0;
-        }();
-        if (evict_unmapped && file != nullptr) {
+        if (evict_gpu_enabled() && file != nullptr) {
             (void) posix_fadvise(file->file_id(), (off_t) first, (off_t) len, POSIX_FADV_DONTNEED);
         }
 #else
@@ -815,14 +846,79 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    void evict_fragment(size_t first, size_t last, struct llama_file * file) {
+#ifdef __linux__
+        if (!evict_gpu_enabled() || file == nullptr) {
+            return;
+        }
+        const int page_size = sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        const size_t len = last - first;
+        if (len > 0) {
+            (void) posix_fadvise(file->file_id(), (off_t) first, (off_t) len, POSIX_FADV_DONTNEED);
+        }
+#else
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        GGML_UNUSED(file);
+#endif
+    }
+
     void prefetch_fragment(size_t first, size_t last) {
         const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
         const size_t beg = first & ~(page_size - 1);
         const size_t end = std::min((last + page_size - 1) & ~(page_size - 1), size);
         if (beg < end) {
-            if (posix_madvise((char *) addr + beg, end - beg, POSIX_MADV_WILLNEED)) {
+            const size_t len = end - beg;
+            if (posix_madvise((char *) addr + beg, len, POSIX_MADV_WILLNEED)) {
                 LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_WILLNEED) failed: %s\n", strerror(errno));
             }
+#ifdef __linux__
+            // posix_madvise(POSIX_MADV_WILLNEED) is asynchronous/best-effort on Linux and can leave
+            // retained CPU-mapped tables (token_embd + PLE ngram table) partially cold on NVMe.
+            // If missing pages fit comfortably in MemAvailable (keeping >= 2 GiB headroom), fault
+            // only non-resident pages synchronously using sequential readahead.
+            if (evict_gpu_enabled()) {
+                const size_t avail = linux_mem_available_bytes();
+                const size_t headroom = 2ULL << 30;
+                const size_t chunk_pages = (64ULL << 20) / page_size;
+                std::vector<unsigned char> vec(chunk_pages);
+                size_t missing_bytes = 0;
+                bool mincore_ok = true;
+                for (size_t off = beg; off < end; off += chunk_pages * page_size) {
+                    const size_t clen = std::min(chunk_pages * page_size, end - off);
+                    const size_t np = (clen + page_size - 1) / page_size;
+                    if (mincore((char *) addr + off, clen, vec.data()) != 0) {
+                        mincore_ok = false;
+                        break;
+                    }
+                    for (size_t p = 0; p < np; ++p) {
+                        if ((vec[p] & 1) == 0) {
+                            missing_bytes += page_size;
+                        }
+                    }
+                }
+                if (mincore_ok && missing_bytes > 0 && avail > headroom && missing_bytes < avail - headroom) {
+                    (void) posix_madvise((char *) addr + beg, len, POSIX_MADV_SEQUENTIAL);
+                    volatile uint8_t sink = 0;
+                    const volatile uint8_t * base = (const volatile uint8_t *) addr;
+                    for (size_t off = beg; off < end; off += chunk_pages * page_size) {
+                        const size_t clen = std::min(chunk_pages * page_size, end - off);
+                        const size_t np = (clen + page_size - 1) / page_size;
+                        if (mincore((char *) addr + off, clen, vec.data()) != 0) {
+                            break;
+                        }
+                        for (size_t p = 0; p < np; ++p) {
+                            if ((vec[p] & 1) == 0) {
+                                sink ^= base[off + p * page_size];
+                            }
+                        }
+                    }
+                    (void) sink;
+                    (void) posix_madvise((char *) addr + beg, len, POSIX_MADV_RANDOM);
+                }
+            }
+#endif
         }
     }
 
@@ -891,6 +987,12 @@ struct llama_mmap::impl {
         GGML_UNUSED(file);
     }
 
+    void evict_fragment(size_t first, size_t last, struct llama_file * file) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        GGML_UNUSED(file);
+    }
+
     void prefetch_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -928,6 +1030,12 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
+    void evict_fragment(size_t first, size_t last, struct llama_file * file) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+        GGML_UNUSED(file);
+    }
+
     void prefetch_fragment(size_t first, size_t last) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
@@ -948,6 +1056,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last, struct llama_file * file) { pimpl->unmap_fragment(first, last, file); }
+void llama_mmap::evict_fragment(size_t first, size_t last, struct llama_file * file) { pimpl->evict_fragment(first, last, file); }
 void llama_mmap::prefetch_fragment(size_t first, size_t last) { pimpl->prefetch_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)

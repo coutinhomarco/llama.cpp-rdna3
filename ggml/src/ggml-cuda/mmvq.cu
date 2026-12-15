@@ -909,9 +909,11 @@ static __global__ void mul_mat_vec_q(
                     case GGML_TYPE_F32:
                         ((float *) dst)[i_dst] = 0.0f;
                         break;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                     case GGML_TYPE_BF16:
                         ((nv_bfloat16 *) dst)[i_dst] = ggml_cuda_cast<nv_bfloat16>(0.0f);
                         break;
+#endif
                     default:
                         __trap(); // the host code allows F32 and BF16 results only
                 }
@@ -1165,9 +1167,11 @@ static __global__ void mul_mat_vec_q(
         case GGML_TYPE_F32:
             write_back((float *) dst + offset_dst);
             break;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         case GGML_TYPE_BF16:
             write_back((nv_bfloat16 *) dst + offset_dst);
             break;
+#endif
         default:
             __trap(); // the host code allows F32 and BF16 results only
     }
@@ -2018,6 +2022,7 @@ static void mul_mat_vec_q_moe_launch(
                 launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
             }
             break;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         case GGML_TYPE_BF16:
             if (has_fusion) {
                 launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
@@ -2025,6 +2030,7 @@ static void mul_mat_vec_q_moe_launch(
                 launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
             }
             break;
+#endif
         default:
             GGML_ABORT("fatal error");
     }

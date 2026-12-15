@@ -567,11 +567,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 sum, ids_dst, (float *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
                 glu_op, glu_limit, x_scale, gate_scale);
             break;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         case GGML_TYPE_BF16:
             ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_BF16>(
                 sum, ids_dst, (nv_bfloat16 *) dst + offset_dst, y_scale, stride_col_dst, tile_x_i_max, tile_y_j_sup,
                 glu_op, glu_limit, x_scale, gate_scale);
             break;
+#endif
         default:
             __trap(); // the host code allows F32 and BF16 results only
     }
@@ -1195,11 +1197,13 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
                 (args.ids_dst, args.tile_spec, (float *) args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
                  args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst, ntj_fd, ntizw_fd);
             break;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         case GGML_TYPE_BF16:
             mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_BF16><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
                 (args.ids_dst, args.tile_spec, (nv_bfloat16 *) args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
                  args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst, ntj_fd, ntizw_fd);
             break;
+#endif
         default:
             GGML_ABORT("fatal error");
     }

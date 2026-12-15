@@ -956,10 +956,12 @@ static __global__ void mul_mat_q_few(
             mmq_few_write_back<type, ncg, nmt, has_ids, fp4, GGML_TYPE_F32>(
                 sum, (float *) dst + offset_dst, row0, nrows_x, ncols, ncols_dst, stride_col_dst, stride_channel_dst, pair, y_scale, scale_x);
             break;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         case GGML_TYPE_BF16:
             mmq_few_write_back<type, ncg, nmt, has_ids, fp4, GGML_TYPE_BF16>(
                 sum, (nv_bfloat16 *) dst + offset_dst, row0, nrows_x, ncols, ncols_dst, stride_col_dst, stride_channel_dst, pair, y_scale, scale_x);
             break;
+#endif
         default:
             __trap(); // the host code allows F32 and BF16 results only
     }

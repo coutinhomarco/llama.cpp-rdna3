@@ -58,6 +58,7 @@ struct llama_mmap {
     void * addr() const;
 
     void unmap_fragment(size_t first, size_t last, struct llama_file * file = nullptr);
+    void evict_fragment(size_t first, size_t last, struct llama_file * file = nullptr);
     void prefetch_fragment(size_t first, size_t last);
 
     static const bool SUPPORTED;
