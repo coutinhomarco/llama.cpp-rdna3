@@ -2,7 +2,11 @@
 #include "rdna3-kacq.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "gated-delta-net-chunked-bf16-gfx11.cuh"
-#include "ggml-cuda/common.cuh"
+#include "ggml-cuda/common-arch.cuh"
+#include "ggml-cuda/common-context.cuh"
+#include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/common-reduce.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
 
 #include <cstdint>
 #include <cstdlib>

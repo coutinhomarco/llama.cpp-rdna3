@@ -1,3 +1,4 @@
+#include "common-context.cuh"
 #include "fill.cuh"
 #include "convert.cuh"
 
@@ -56,6 +57,21 @@ void ggml_cuda_op_fill_value(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             } else {
                 const int64_t nb = (k + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;
                 fill_kernel<<<nb, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((half *)dst_d, k, ggml_cuda_cast<half>(value));
+            }
+            break;
+        case GGML_TYPE_BF16:
+            if (aligned16 && (k % 8) == 0 && k >= 2048) {
+                const nv_bfloat16 bv = ggml_cuda_cast<nv_bfloat16>(value);
+                uint16_t b16;
+                memcpy(&b16, &bv, sizeof(b16));
+                const uint32_t b32 = uint32_t(b16) | (uint32_t(b16) << 16);
+                const uint4 v4 = make_uint4(b32, b32, b32, b32);
+                const int64_t k8 = k / 8;
+                const int64_t nb = (k8 + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;
+                fill_kernel_u4<<<nb, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((uint4 *)dst_d, k8, v4);
+            } else {
+                const int64_t nb = (k + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;
+                fill_kernel<<<nb, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((nv_bfloat16 *)dst_d, k, ggml_cuda_cast<nv_bfloat16>(value));
             }
             break;
         default:

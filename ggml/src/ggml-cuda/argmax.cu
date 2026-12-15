@@ -2,7 +2,8 @@
 #include <cstdint>
 
 #include "argmax.cuh"
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "sum.cuh"
 
 static __device__ __forceinline__ bool argmax_better(const float val, const int col, const float maxval, const int argmax) {

@@ -1,6 +1,8 @@
 #if defined(GGML_USE_HIP) && defined(__HIP_PLATFORM_AMD__)
 #include <memory>
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-float.cuh"
 #include "mmb.cuh"
 #include "unary.cuh"
 #include <unordered_map>

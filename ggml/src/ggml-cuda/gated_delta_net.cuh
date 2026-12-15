@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 struct ggml_cuda_gdn_fused_gates {

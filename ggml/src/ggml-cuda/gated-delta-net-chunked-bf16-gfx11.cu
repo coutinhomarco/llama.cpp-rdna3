@@ -63,7 +63,9 @@
 // ---------------------------------------------------------------------------------------------
 
 #include "gated-delta-net-chunked-bf16-gfx11.cuh"
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
 
 #define GDN_BF16_BT  64
 #define GDN_BF16_KD  128

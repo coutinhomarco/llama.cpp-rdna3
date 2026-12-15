@@ -1,6 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "rdna3-kacq.cuh"
 #include "fattn-common.cuh"
 

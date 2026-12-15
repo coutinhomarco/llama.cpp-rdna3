@@ -36,7 +36,7 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 if (LLAMA_SPEC_TIMING_TRACE)
-    set_source_files_properties(server-context.cpp PROPERTIES COMPILE_DEFINITIONS SPEC_TIMING_TRACE)
+    set_property(SOURCE server-context.cpp APPEND PROPERTY COMPILE_DEFINITIONS SPEC_TIMING_TRACE)
 endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
@@ -58,6 +58,8 @@ add_library(${TARGET}
     server-models.h
     server-models-sched.cpp
     server-models-sched.h
+    server-service.cpp
+    server-service.h
 )
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 

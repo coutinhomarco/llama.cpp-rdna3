@@ -75,7 +75,7 @@ ggml_add_backend_library(ggml-hip
                         )
 
 if (LLAMA_SPEC_TIMING_TRACE)
-    set_source_files_properties(../ggml-cuda/ggml-cuda.cu PROPERTIES COMPILE_DEFINITIONS SPEC_TIMING_TRACE)
+    set_property(SOURCE ../ggml-cuda/ggml-cuda.cu APPEND PROPERTY COMPILE_DEFINITIONS SPEC_TIMING_TRACE)
 endif()
 
 # TODO: do not use CUDA definitions for HIP

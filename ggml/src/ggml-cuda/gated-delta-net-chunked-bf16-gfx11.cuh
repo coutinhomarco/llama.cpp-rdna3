@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #ifdef GGML_USE_HIP
 bool ggml_cuda_op_gated_delta_net_chunked_bf16_gfx11(
